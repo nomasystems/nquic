@@ -28,10 +28,12 @@
     accept/2,
     accept_stream/1,
     accept_stream/2,
+    await_writable/3,
     close/1,
     close/2,
     close_stream/2,
     connect/3,
+    flush/1,
     conn_state/1,
     info/1,
     initiate_key_update/1,
@@ -45,6 +47,8 @@
     reset_stream/3,
     send/3,
     send/4,
+    send_capped/4,
+    send_capped_noflush/4,
     send_datagram/2,
     send_fin/3,
     send_fin/4,
@@ -71,6 +75,8 @@
     accept_waiters = [] :: [#waiter{}],
     pending_streams = queue:new() :: queue:queue(nquic:stream_id()),
     datagrams = queue:new() :: queue:queue(binary()),
+    writable = #{} :: #{nquic:stream_id() => true},
+    writable_waiters = #{} :: #{nquic:stream_id() => #waiter{}},
     closed = false :: boolean()
 }).
 
@@ -114,6 +120,31 @@ send_fin(Drv, StreamId, Data) ->
 -spec send_fin(driver(), nquic:stream_id(), iodata(), timeout()) -> ok | {error, term()}.
 send_fin(Drv, StreamId, Data, Timeout) ->
     call(Drv, {send_fin, StreamId, Data, Timeout}).
+
+-doc "Queue at most the octets the windows and the send buffer allow, then flush. Mirrors `nquic_lib:send_capped/4'.".
+-spec send_capped(driver(), nquic:stream_id(), iodata(), fin | nofin) ->
+    {ok, non_neg_integer()} | {error, term()}.
+send_capped(Drv, StreamId, Data, Fin) ->
+    call(Drv, {send_capped, StreamId, Data, Fin, flush}).
+
+-doc "Same as `send_capped/4' without the flush. Mirrors `nquic_lib:send_capped_noflush/4'.".
+-spec send_capped_noflush(driver(), nquic:stream_id(), iodata(), fin | nofin) ->
+    {ok, non_neg_integer()} | {error, term()}.
+send_capped_noflush(Drv, StreamId, Data, Fin) ->
+    call(Drv, {send_capped, StreamId, Data, Fin, noflush}).
+
+-doc "Flush the queued frames. Mirrors `nquic_lib:flush/1'.".
+-spec flush(driver()) -> ok | {error, term()}.
+flush(Drv) ->
+    call(Drv, flush).
+
+-doc """
+Wait for a `{stream_writable, StreamId}' event that came after the last
+capped send on the stream.
+""".
+-spec await_writable(driver(), nquic:stream_id(), timeout()) -> ok | {error, term()}.
+await_writable(Drv, StreamId, Timeout) ->
+    call(Drv, {await_writable, StreamId, Timeout}).
 
 -doc "Send an unreliable DATAGRAM. Mirrors `nquic:send_datagram/2'.".
 -spec send_datagram(driver(), binary()) -> ok | {error, term()}.
@@ -310,6 +341,8 @@ loop(#st{socket = Socket, parent = Parent} = St) ->
             loop(St);
         {recv_timeout, From, StreamId} ->
             loop(expire_recv_waiter(From, StreamId, St));
+        {writable_timeout, From, StreamId} ->
+            loop(expire_writable_waiter(From, StreamId, St));
         {accept_timeout, From} ->
             loop(expire_accept_waiter(From, St));
         {quic_drain, _Listener} ->
@@ -400,6 +433,24 @@ handle_call({send, StreamId, Data, Timeout}, From, St) ->
     bp_send(nofin, StreamId, Data, Timeout, From, St);
 handle_call({send_fin, StreamId, Data, Timeout}, From, St) ->
     bp_send(fin, StreamId, Data, Timeout, From, St);
+handle_call({send_capped, StreamId, Data, Fin, Mode}, From, #st{ctx = Ctx, writable = W} = St) ->
+    case lib_send_capped(Mode, Ctx, StreamId, Data, Fin) of
+        {ok, Queued, Ctx1} ->
+            reply(From, {ok, Queued}),
+            St#st{ctx = Ctx1, writable = maps:remove(StreamId, W)};
+        {error, Reason, Ctx1} ->
+            reply(From, {error, Reason}),
+            St#st{ctx = Ctx1};
+        {error, Reason} ->
+            reply(From, {error, Reason}),
+            St
+    end;
+handle_call(flush, From, #st{ctx = Ctx} = St) ->
+    {ok, Ctx1} = nquic_lib:flush(Ctx),
+    reply(From, ok),
+    St#st{ctx = Ctx1};
+handle_call({await_writable, StreamId, Timeout}, From, St) ->
+    try_await_writable(StreamId, From, Timeout, St);
 handle_call({send_datagram, Data}, From, #st{ctx = Ctx} = St) ->
     case nquic_lib:send_datagram(Ctx, Data) of
         {ok, Ctx1} ->
@@ -600,6 +651,45 @@ expire_accept_waiter(From, #st{accept_waiters = Waiters} = St) ->
             St
     end.
 
+-spec try_await_writable(nquic:stream_id(), from(), timeout(), #st{}) -> #st{}.
+try_await_writable(StreamId, From, Timeout, #st{writable = W, writable_waiters = WW} = St) ->
+    case maps:take(StreamId, W) of
+        {true, W1} ->
+            reply(From, ok),
+            St#st{writable = W1};
+        error ->
+            Timer = arm_timer(Timeout, {writable_timeout, From, StreamId}),
+            St#st{writable_waiters = WW#{StreamId => #waiter{from = From, timer = Timer}}}
+    end.
+
+-spec satisfy_writable(nquic:stream_id(), #st{}) -> #st{}.
+satisfy_writable(StreamId, #st{writable = W, writable_waiters = WW} = St) ->
+    case maps:take(StreamId, WW) of
+        {#waiter{from = From, timer = Timer}, WW1} ->
+            cancel_timer(Timer),
+            reply(From, ok),
+            St#st{writable_waiters = WW1};
+        error ->
+            St#st{writable = W#{StreamId => true}}
+    end.
+
+-spec expire_writable_waiter(from(), nquic:stream_id(), #st{}) -> #st{}.
+expire_writable_waiter(From, StreamId, #st{writable_waiters = WW} = St) ->
+    case maps:find(StreamId, WW) of
+        {ok, #waiter{from = From}} ->
+            reply(From, {error, timeout}),
+            St#st{writable_waiters = maps:remove(StreamId, WW)};
+        _ ->
+            St
+    end.
+
+-spec lib_send_capped(flush | noflush, nquic:ctx(), nquic:stream_id(), iodata(), fin | nofin) ->
+    {ok, non_neg_integer(), nquic:ctx()} | {error, term(), nquic:ctx()} | {error, term()}.
+lib_send_capped(flush, Ctx, StreamId, Data, Fin) ->
+    nquic_lib:send_capped(Ctx, StreamId, Data, Fin);
+lib_send_capped(noflush, Ctx, StreamId, Data, Fin) ->
+    nquic_lib:send_capped_noflush(Ctx, StreamId, Data, Fin).
+
 %%%-----------------------------------------------------------------------------
 %% BACKPRESSURE-AWARE SEND
 %%
@@ -717,6 +807,8 @@ remaining(Deadline) ->
 -spec process_events([nquic_protocol:event()], #st{}) -> #st{}.
 process_events([], St) ->
     St;
+process_events([{stream_writable, StreamId} | Rest], St) ->
+    process_events(Rest, satisfy_writable(StreamId, St));
 process_events([{stream_data, StreamId} | Rest], St) ->
     process_events(Rest, satisfy_recv_waiters(StreamId, St));
 process_events([{stream_opened, StreamId} | Rest], St) ->

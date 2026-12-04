@@ -87,6 +87,9 @@ cc_idle_reset_halves_cwnd_prop_test_() ->
 no_loss_above_largest_acked_prop_test_() ->
     {timeout, 60, ?_assert(triq:check(triq:numtests(1000, prop_no_loss_above_largest_acked())))}.
 
+capped_send_delivery_prop_test_() ->
+    {timeout, 60, ?_assert(triq:check(triq:numtests(300, prop_capped_send_delivery())))}.
+
 
 varint() ->
     ?LET(Bits, int(0, 62),
@@ -819,3 +822,124 @@ prop_no_loss_above_largest_acked() ->
             ),
             lists:all(fun(Ok) -> Ok end, Checks)
         end).
+
+prop_capped_send_delivery() ->
+    ?FORALL(
+        {Sizes, ConnWindow, StreamWindow, HighWater, Grants},
+        {
+            list(int(0, 5000)),
+            int(0, 6000),
+            int(0, 6000),
+            int(1, 6000),
+            non_empty(list(int(1, 4000)))
+        },
+        begin
+            State0 = capped_send_state(ConnWindow, StreamWindow, HighWater),
+            Pieces = capped_send_pieces(Sizes),
+            Input = iolist_to_binary(Pieces),
+            {State1, Wire1, Ok} = capped_send_pieces_loop(Pieces, State0, [], Grants, true),
+            {_, Wire2} = capped_drain_all(State1, Wire1),
+            Ok andalso capped_wire_ok(Input, Wire2)
+        end
+    ).
+
+capped_send_state(ConnWindow, StreamWindow, HighWater) ->
+    Stream = #stream_state{
+        stream_id = 0,
+        type = bidi,
+        send_state = ready,
+        send_max_data = StreamWindow,
+        recv_window = 1 bsl 20
+    },
+    #conn_state{
+        role = client,
+        dcid = <<1, 2, 3, 4>>,
+        flow = #conn_flow{remote_max_data = ConnWindow},
+        streams_state = #conn_streams{
+            streams = #{0 => Stream}, send_buffer_high_water = HighWater
+        },
+        loss_state = nquic_loss:init()
+    }.
+
+capped_send_pieces(Sizes) ->
+    {Pieces, _} = lists:mapfoldl(
+        fun(Size, Off) ->
+            {<<<<((Off + K) rem 251)>> || K <- lists:seq(0, Size - 1)>>, Off + Size}
+        end,
+        0,
+        Sizes
+    ),
+    Pieces.
+
+capped_send_pieces_loop([], State, Wire, _Grants, Ok) ->
+    {capped_send_empty_fin(State), Wire, Ok};
+capped_send_pieces_loop([Piece], State, Wire, Grants, Ok) ->
+    capped_send_piece(Piece, fin, [], State, Wire, Grants, Ok);
+capped_send_pieces_loop([Piece | Rest], State, Wire, Grants, Ok) ->
+    capped_send_piece(Piece, nofin, Rest, State, Wire, Grants, Ok).
+
+capped_send_empty_fin(State) ->
+    {ok, 0, State1} = nquic_protocol:send_stream_capped(0, <<>>, fin, State),
+    State1.
+
+capped_send_piece(Piece, Fin, Rest, State, Wire, [Grant | Grants], Ok) ->
+    Expected = capped_expected(byte_size(Piece), State),
+    {ok, Queued, State1} = nquic_protocol:send_stream_capped(0, Piece, Fin, State),
+    Blocked = maps:is_key(0, (State1#conn_state.streams_state)#conn_streams.blocked_streams),
+    case Queued =:= byte_size(Piece) of
+        true ->
+            Ok1 = Ok andalso Queued =:= Expected andalso not Blocked,
+            capped_send_pieces_loop(Rest, State1, Wire, Grants ++ [Grant], Ok1);
+        false ->
+            Ok1 = Ok andalso Queued =:= Expected andalso Blocked,
+            <<_:Queued/binary, Tail/binary>> = Piece,
+            {State2, Wire1} = capped_drain_all(capped_grant(Grant, State1), Wire),
+            capped_send_piece(Tail, Fin, Rest, State2, Wire1, Grants ++ [Grant], Ok1)
+    end.
+
+capped_expected(Size, #conn_state{flow = Flow, streams_state = SS}) ->
+    #stream_state{
+        send_offset = Off, send_max_data = SMD, pending_send_size = Pending
+    } = maps:get(0, SS#conn_streams.streams),
+    BufferAvail = max(0, SS#conn_streams.send_buffer_high_water - Pending),
+    ConnAvail = max(0, Flow#conn_flow.remote_max_data - Flow#conn_flow.data_sent),
+    min(Size, min(BufferAvail, min(ConnAvail, max(0, SMD - Off)))).
+
+capped_grant(Grant, #conn_state{flow = Flow, streams_state = SS} = State) ->
+    Streams = SS#conn_streams.streams,
+    Stream = maps:get(0, Streams),
+    Stream1 = Stream#stream_state{send_max_data = Stream#stream_state.send_max_data + Grant},
+    State#conn_state{
+        flow = Flow#conn_flow{remote_max_data = Flow#conn_flow.remote_max_data + Grant},
+        streams_state = SS#conn_streams{streams = Streams#{0 => Stream1}}
+    }.
+
+capped_drain_all(State, Wire) ->
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State),
+    Flow = State1#conn_state.flow,
+    Frames = [F || {_, _, #stream{} = F} <- Flow#conn_flow.pending_app_pre_encoded],
+    State2 = State1#conn_state{
+        flow = Flow#conn_flow{pending_app_pre_encoded = [], queued_app_send_bytes = 0}
+    },
+    case Frames of
+        [] -> {State2, Wire};
+        _ -> capped_drain_all(State2, Frames ++ Wire)
+    end.
+
+capped_wire_ok(Input, Wire) ->
+    Sorted = lists:keysort(#stream.offset, Wire),
+    {Contiguous, _} = lists:foldl(
+        fun(#stream{offset = Off, length = Len}, {Acc, Next}) ->
+            {Acc andalso Off =:= Next, Next + Len}
+        end,
+        {true, 0},
+        Sorted
+    ),
+    Data = iolist_to_binary([D || #stream{data = D} <- Sorted]),
+    Fins = [Off || #stream{fin = true, offset = Off} <- Sorted],
+    LastOff =
+        case Sorted of
+            [] -> none;
+            _ -> (lists:last(Sorted))#stream.offset
+        end,
+    Contiguous andalso Data =:= Input andalso Fins =:= [LastOff].

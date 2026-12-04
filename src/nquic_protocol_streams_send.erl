@@ -16,12 +16,15 @@ Frame sizing helpers are `stream_frame_overhead/2` and
 `stream_frame_size/3`.
 
 Readiness/blocked tracking (`check_writable_1byte/2`, `is_writable/2`,
-`mark_blocked/2`, `clear_blocked/2`, `scan_blocked_streams/1`,
-`scan_blocked_stream/2`) detects flow/CC writable-edge transitions, and
-the pending-send index (`mark_pending_send/2`, `clear_pending_send/2`,
-`has_pending_send/1`, `sync_pending_send/2`, `put_stream/3`) plus peer
-stream-id tracking (`track_peer_stream_id/2`) round out the send-side
-bookkeeping. Terminal reclamation and MAX_STREAMS auto-extension are
+`mark_blocked/2`, `mark_buffer_blocked/2`, `clear_blocked/2`,
+`scan_blocked_streams/1`, `scan_blocked_stream/2`) detects flow, CC and
+send buffer writable-edge transitions. A stream in `blocked_streams` maps
+to `true` when a window held it, and to `buffer` when the send buffer
+held it. A `buffer` stream is writable again only when at most half of
+its buffer is in use. The pending-send index (`mark_pending_send/2`,
+`clear_pending_send/2`, `has_pending_send/1`, `sync_pending_send/2`,
+`put_stream/3`) plus peer stream-id tracking (`track_peer_stream_id/2`)
+round out the send-side bookkeeping. Terminal reclamation and MAX_STREAMS auto-extension are
 delegated to `nquic_protocol_streams_lifecycle`.
 """.
 
@@ -35,6 +38,7 @@ delegated to `nquic_protocol_streams_lifecycle`.
     has_pending_send/1,
     is_writable/2,
     mark_blocked/2,
+    mark_buffer_blocked/2,
     mark_pending_send/2,
     scan_blocked_stream/2,
     scan_blocked_streams/1,
@@ -45,6 +49,7 @@ delegated to `nquic_protocol_streams_lifecycle`.
 ]).
 
 -define(MAX_STREAM_FRAME_LENGTH, 16383).
+-define(WRITABLE_BUFFER_DIVISOR, 2).
 
 -doc """
 Check that at least one byte can be sent on the given stream right now.
@@ -406,6 +411,13 @@ incr_opened_peer_count(uni, #conn_state{streams_state = SS} = State) ->
         }
     }.
 
+-spec is_unblocked(true | buffer, #stream_state{}, nquic_protocol:state()) -> boolean().
+is_unblocked(true, Stream, State) ->
+    check_writable_1byte(Stream, State);
+is_unblocked(buffer, #stream_state{pending_send_size = Size} = Stream, State) ->
+    #conn_streams{send_buffer_high_water = HighWater} = State#conn_state.streams_state,
+    Size =< HighWater div ?WRITABLE_BUFFER_DIVISOR andalso check_writable_1byte(Stream, State).
+
 -doc """
 Public predicate: is this stream currently writable?
 Unknown stream IDs return false. Applies the lazy stream-limit
@@ -426,6 +438,16 @@ is_writable(StreamID, #conn_state{streams_state = #conn_streams{streams = Stream
 mark_blocked(StreamID, #conn_state{streams_state = SS0} = State) ->
     BS = SS0#conn_streams.blocked_streams,
     NewSS = SS0#conn_streams{blocked_streams = BS#{StreamID => true}},
+    State#conn_state{streams_state = NewSS}.
+
+-doc """
+Mark a stream that the send buffer held. A scan reports it writable only
+when at most half of `send_buffer_high_water` is in use.
+""".
+-spec mark_buffer_blocked(nquic:stream_id(), nquic_protocol:state()) -> nquic_protocol:state().
+mark_buffer_blocked(StreamID, #conn_state{streams_state = SS0} = State) ->
+    BS = SS0#conn_streams.blocked_streams,
+    NewSS = SS0#conn_streams{blocked_streams = BS#{StreamID => buffer}},
     State#conn_state{streams_state = NewSS}.
 
 -doc """
@@ -483,13 +505,13 @@ scan_blocked_stream(
     StreamID,
     #conn_state{streams_state = #conn_streams{blocked_streams = BS, streams = Streams}} = State
 ) ->
-    case maps:is_key(StreamID, BS) of
-        false ->
+    case maps:find(StreamID, BS) of
+        error ->
             {[], State};
-        true ->
+        {ok, BlockedOn} ->
             case maps:find(StreamID, Streams) of
                 {ok, Stream} ->
-                    case check_writable_1byte(Stream, State) of
+                    case is_unblocked(BlockedOn, Stream, State) of
                         true ->
                             {[{stream_writable, StreamID}], clear_blocked(StreamID, State)};
                         false ->
@@ -510,10 +532,10 @@ scan_blocked_streams(
     #conn_state{streams_state = #conn_streams{blocked_streams = BS, streams = Streams}} = State
 ) ->
     maps:fold(
-        fun(StreamID, _, {Events, StateAcc}) ->
+        fun(StreamID, BlockedOn, {Events, StateAcc}) ->
             case maps:find(StreamID, Streams) of
                 {ok, Stream} ->
-                    case check_writable_1byte(Stream, StateAcc) of
+                    case is_unblocked(BlockedOn, Stream, StateAcc) of
                         true ->
                             StateAcc1 = clear_blocked(StreamID, StateAcc),
                             {[{stream_writable, StreamID} | Events], StateAcc1};
