@@ -852,6 +852,23 @@ is_writable_terminal_send_stream_returns_false_test() ->
     Ctx = make_ctx_with_state(state_with_closed_stream(0)),
     ?assertNot(nquic_lib:is_writable(Ctx, 0)).
 
+send_capped_noflush_open_stream_queues_test() ->
+    {ok, StreamId, Ctx1} = nquic_lib:open_stream(make_ctx(), #{type => bidi}),
+    ?assertMatch({ok, 3, _}, nquic_lib:send_capped_noflush(Ctx1, StreamId, <<"abc">>, fin)).
+
+send_capped_terminal_stream_returns_error_test() ->
+    Ctx = make_ctx_with_state(state_with_closed_stream(0)),
+    ?assertMatch({error, stream_closed, _}, nquic_lib:send_capped(Ctx, 0, <<"x">>, nofin)),
+    ?assertMatch({error, stream_closed, _}, nquic_lib:send_capped_noflush(Ctx, 0, <<"x">>, nofin)).
+
+send_capped_invalid_stream_id_returns_error_test() ->
+    Ctx = make_ctx(),
+    StreamId = 1 bsl 62,
+    ?assertEqual({error, invalid_stream_id}, nquic_lib:send_capped(Ctx, StreamId, <<"x">>, nofin)),
+    ?assertEqual(
+        {error, invalid_stream_id}, nquic_lib:send_capped_noflush(Ctx, StreamId, <<"x">>, nofin)
+    ).
+
 make_state() ->
     #conn_state{
         role = client,

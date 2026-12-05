@@ -137,10 +137,23 @@ blocked `accept/1,2` on a stopped listener returns `{error, closed}`.
 
 A stream send is bounded by two windows: the connection's `MAX_DATA`
 and the stream's `MAX_STREAM_DATA` credit, both granted by the peer.
-`nquic_lib:send/3` / `nquic_lib:send_fin/3` admit as much as the
-windows allow and return the updated context; the owner's recv loop
-processes inbound `MAX_DATA` / `MAX_STREAM_DATA` frames that reopen
-the window and resumes parked stream writes.
+
+`nquic_lib:send/3` and `nquic_lib:send_fin/3` queue the whole piece or
+refuse it with `{error, {conn_flow_control_blocked | stream_flow_control_blocked, Limit}, Ctx}`.
+A piece larger than the free window is refused even when part of it
+fits.
+
+`nquic_lib:send_capped/4` queues the first octets of the piece that the
+windows and the `send_buffer` option allow, and returns their count.
+FIN goes out only with the last octet of a `fin` piece. When the count is
+less than the size of the piece, the owner keeps the rest and sends it
+after the next `{stream_writable, StreamId}` event.
+`nquic_lib:send_capped_noflush/4` is the same call without the flush.
+
+The owner's recv loop processes the inbound `MAX_DATA` and
+`MAX_STREAM_DATA` frames that reopen a window, and the ACKs that drain
+the send buffer. Each turns a blocked stream into a
+`{stream_writable, StreamId}` event.
 `nquic_lib:is_writable/2` is a point-in-time probe the owner can
 check between recv turns: a `false` does not guarantee the next send
 fails, and a `true` can be stale before the owner acts on it.

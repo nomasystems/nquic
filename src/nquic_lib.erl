@@ -72,6 +72,8 @@ have no listener, and never receive it.
     reset_stream/3,
     schedule_timers/1,
     send/3,
+    send_capped/4,
+    send_capped_noflush/4,
     send_datagram/2,
     send_fin/3,
     send_fin_noflush/3,
@@ -165,6 +167,55 @@ send(Ctx, StreamId, Data) ->
     case nquic_protocol:send_stream(StreamId, Data, nofin, nquic_ctx:state(Ctx)) of
         {ok, State1} ->
             flush_ctx(nquic_ctx:set_state(Ctx, State1));
+        {error, Reason, State1} ->
+            {error, Reason, nquic_ctx:set_state(Ctx, State1)};
+        {error, _} = Err ->
+            Err
+    end.
+
+-doc """
+Queue the first octets of `Data` that the windows and the send buffer
+allow, then flush.
+
+`Queued` counts the octets that went into the stream, from 0 to the size
+of `Data`. The connection window (`MAX_DATA`), the stream window
+(`MAX_STREAM_DATA`) and the `send_buffer` option cap it. With `fin`, FIN
+goes out only when `Queued` equals the size of `Data`. An empty `Data`
+with `fin` closes the send side.
+
+When `Queued` is less than the size of `Data`, a later
+`{stream_writable, StreamId}` event tells the owner to send the rest. A
+window limit also sends DATA_BLOCKED or STREAM_DATA_BLOCKED to the peer,
+one time for each limit value (RFC 9000 Section 4.1). A send buffer limit
+ends when the drain has emptied at least half of the buffer.
+""".
+-spec send_capped(nquic:ctx(), nquic:stream_id(), iodata(), fin | nofin) ->
+    {ok, Queued :: non_neg_integer(), nquic:ctx()}
+    | {error, nquic_error:any_reason(), nquic:ctx()}
+    | {error, nquic_error:any_reason()}.
+send_capped(Ctx, StreamId, Data, Fin) ->
+    case send_capped_noflush(Ctx, StreamId, Data, Fin) of
+        {ok, Queued, Ctx1} ->
+            {ok, Ctx2} = flush_ctx(Ctx1),
+            {ok, Queued, Ctx2};
+        {error, _, _} = Err ->
+            Err;
+        {error, _} = Err ->
+            Err
+    end.
+
+-doc """
+Same as `send_capped/4` without the flush. Use it to batch sends into one
+later `flush/1`.
+""".
+-spec send_capped_noflush(nquic:ctx(), nquic:stream_id(), iodata(), fin | nofin) ->
+    {ok, Queued :: non_neg_integer(), nquic:ctx()}
+    | {error, nquic_error:any_reason(), nquic:ctx()}
+    | {error, nquic_error:any_reason()}.
+send_capped_noflush(Ctx, StreamId, Data, Fin) ->
+    case nquic_protocol:send_stream_capped(StreamId, Data, Fin, nquic_ctx:state(Ctx)) of
+        {ok, Queued, State1} ->
+            {ok, Queued, nquic_ctx:set_state(Ctx, State1)};
         {error, Reason, State1} ->
             {error, Reason, nquic_ctx:set_state(Ctx, State1)};
         {error, _} = Err ->

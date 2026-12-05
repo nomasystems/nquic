@@ -77,7 +77,7 @@
     recv_waiters = #{} :: #{nquic:stream_id() => gen_statem:from()},
     accept_stream_waiters = queue:new() :: queue:queue(gen_statem:from()),
     pending_streams = queue:new() :: queue:queue(nquic:stream_id()),
-    blocked_streams = #{} :: #{nquic:stream_id() => true},
+    blocked_streams = #{} :: #{nquic:stream_id() => true | buffer},
     pending_send_streams = #{} :: #{nquic:stream_id() => true},
     send_buffer_high_water = 1048576 :: pos_integer(),
     send_timeout = infinity :: timeout(),

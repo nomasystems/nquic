@@ -120,6 +120,21 @@ can_emit_inline(
 can_emit_inline(_StreamState, _DataLen, _State) ->
     false.
 
+-spec capped_flow_limits(
+    non_neg_integer(), non_neg_integer(), state(), #stream_state{}
+) -> [{conn_flow_control_blocked | stream_flow_control_blocked, non_neg_integer()}].
+capped_flow_limits(ConnAvail, StreamAvail, #conn_state{flow = Flow}, _StreamState) when
+    ConnAvail < StreamAvail
+->
+    [{conn_flow_control_blocked, Flow#conn_flow.remote_max_data}];
+capped_flow_limits(ConnAvail, StreamAvail, _State, StreamState) when ConnAvail > StreamAvail ->
+    [{stream_flow_control_blocked, StreamState#stream_state.send_max_data}];
+capped_flow_limits(_ConnAvail, _StreamAvail, #conn_state{flow = Flow}, StreamState) ->
+    [
+        {conn_flow_control_blocked, Flow#conn_flow.remote_max_data},
+        {stream_flow_control_blocked, StreamState#stream_state.send_max_data}
+    ].
+
 -spec check_send_flow(state(), #stream_state{}, non_neg_integer()) ->
     ok | {blocked, atom(), non_neg_integer()}.
 check_send_flow(State, StreamState, DataLen) ->
@@ -346,13 +361,12 @@ emit_stream_inline(
         end,
     {ok, State4}.
 
--spec flow_send_avail(state(), #stream_state{}) -> non_neg_integer().
-flow_send_avail(State, StreamState) ->
+-spec flow_send_room(state(), #stream_state{}) ->
+    {ConnAvail :: non_neg_integer(), StreamAvail :: non_neg_integer()}.
+flow_send_room(State, StreamState) ->
     #conn_state{flow = #conn_flow{remote_max_data = RMD, data_sent = Sent}} = State,
     #stream_state{send_max_data = SMD, send_offset = Off} = StreamState,
-    ConnAvail = max(0, RMD - Sent),
-    StreamAvail = max(0, SMD - Off),
-    min(ConnAvail, StreamAvail).
+    {max(0, RMD - Sent), max(0, SMD - Off)}.
 
 -doc """
 Encrypt all queued frames into QUIC packets and return them.
@@ -754,7 +768,6 @@ pto_space(#conn_state{loss_state = LS, crypto = #conn_crypto{keys = Keys}}) ->
 
 -spec queue_capped(
     non_neg_integer(),
-    non_neg_integer(),
     iodata(),
     fin | nofin,
     nquic:stream_id(),
@@ -762,12 +775,40 @@ pto_space(#conn_state{loss_state = LS, crypto = #conn_crypto{keys = Keys}}) ->
     map(),
     state()
 ) -> {ok, non_neg_integer(), state()} | {error, term(), state()}.
-queue_capped(0, _DataLen, _DataBin, _Fin, StreamID, _StreamState, _Streams0, State) ->
-    {ok, 0, nquic_protocol_streams_send:mark_blocked(StreamID, State)};
-queue_capped(QueueLen, DataLen, DataBin, Fin, StreamID, StreamState, Streams0, State) ->
-    Bin = iolist_to_binary(DataBin),
-    <<Head:QueueLen/binary, _/binary>> = Bin,
+queue_capped(_DataLen, _DataBin, _Fin, _StreamID, #stream_state{send_state = SState}, _, State) when
+    SState =/= ready, SState =/= send
+->
+    {error, stream_closed, State};
+queue_capped(0, _DataBin, nofin, _StreamID, _StreamState, _Streams0, State) ->
+    {ok, 0, State};
+queue_capped(0, DataBin, fin, StreamID, StreamState, Streams0, State) ->
+    queue_capped_head(0, DataBin, true, StreamID, StreamState, Streams0, State);
+queue_capped(DataLen, DataBin, Fin, StreamID, StreamState, Streams0, State) ->
+    #conn_streams{send_buffer_high_water = HighWater} = State#conn_state.streams_state,
+    BufferAvail = max(0, HighWater - StreamState#stream_state.pending_send_size),
+    {ConnAvail, StreamAvail} = flow_send_room(State, StreamState),
+    FlowAvail = min(ConnAvail, StreamAvail),
+    QueueLen = min(DataLen, min(BufferAvail, FlowAvail)),
     IsFin = Fin =:= fin andalso QueueLen =:= DataLen,
+    case queue_capped_head(QueueLen, DataBin, IsFin, StreamID, StreamState, Streams0, State) of
+        {ok, QueueLen, State1} when QueueLen =:= DataLen ->
+            {ok, QueueLen, State1};
+        {ok, QueueLen, State1} when FlowAvail =< BufferAvail ->
+            Limits = capped_flow_limits(ConnAvail, StreamAvail, State, StreamState),
+            {ok, QueueLen, signal_capped_limits(Limits, StreamID, State1)};
+        {ok, QueueLen, State1} ->
+            {ok, QueueLen, nquic_protocol_streams_send:mark_buffer_blocked(StreamID, State1)};
+        {error, _, _} = Err ->
+            Err
+    end.
+
+-spec queue_capped_head(
+    non_neg_integer(), iodata(), boolean(), nquic:stream_id(), #stream_state{}, map(), state()
+) -> {ok, non_neg_integer(), state()} | {error, term(), state()}.
+queue_capped_head(0, _DataBin, false, _StreamID, _StreamState, _Streams0, State) ->
+    {ok, 0, State};
+queue_capped_head(QueueLen, DataBin, IsFin, StreamID, StreamState, Streams0, State) ->
+    <<Head:QueueLen/binary, _/binary>> = iolist_to_binary(DataBin),
     case nquic_stream_statem:handle_send(StreamState, Head, IsFin) of
         {ok, NewStreamState} ->
             State1 = nquic_flow:on_stream_data_sent(State, StreamID, QueueLen),
@@ -781,28 +822,6 @@ queue_capped(QueueLen, DataLen, DataBin, Fin, StreamID, StreamState, Streams0, S
         {error, Reason} ->
             {error, Reason, State}
     end.
-
--spec queue_capped_dispatch(
-    ok | {blocked, atom(), non_neg_integer()},
-    nquic:stream_id(),
-    iodata(),
-    non_neg_integer(),
-    fin | nofin,
-    #stream_state{},
-    map(),
-    state()
-) -> {ok, non_neg_integer(), state()} | {error, term(), state()}.
-queue_capped_dispatch(
-    {blocked, Tag, Limit}, StreamID, _DataBin, _DataLen, _Fin, _StreamState, _Streams0, State
-) ->
-    {error, {Tag, Limit}, nquic_protocol_streams:signal_blocked(Tag, Limit, StreamID, State)};
-queue_capped_dispatch(ok, StreamID, DataBin, DataLen, Fin, StreamState, Streams0, State) ->
-    HighWater =
-        (State#conn_state.streams_state)#conn_streams.send_buffer_high_water,
-    BufferAvail = max(0, HighWater - StreamState#stream_state.pending_send_size),
-    FlowAvail = flow_send_avail(State, StreamState),
-    QueueLen = min(DataLen, min(BufferAvail, FlowAvail)),
-    queue_capped(QueueLen, DataLen, DataBin, Fin, StreamID, StreamState, Streams0, State).
 
 -spec queue_close_frame(#connection_close{}, state()) -> {ok, state()}.
 queue_close_frame(Frame, #conn_state{crypto = Crypto} = State) ->
@@ -978,17 +997,19 @@ send_stream(StreamID, DataBin, Fin, State) ->
     ).
 
 -doc """
-Queue at most `send_buffer_high_water - byte_size(pending_send_data)`
-bytes of `DataBin` onto the stream's outbound buffer, capped further by
-the peer's connection / stream flow-control windows. Returns the number
-of bytes accepted; the caller is responsible for parking the unaccepted
-tail (e.g. as a `send_waiter`) so it can be queued later when the drain
-or a peer flow-control update frees room.
-`fin` is only latched when the entire input fits; a partial accept
-leaves FIN un-latched so the eventual final byte carries the FIN.
-On stream / connection flow-control rejection (peer's window is full),
-returns `{error, Reason, State}` with the stream recorded in
-`blocked_streams` so a later `stream_writable` event can fire.
+Queue the first octets of `DataBin` that the windows and the send buffer
+allow, and return their count.
+
+The count is `min(DataLen, BufferAvail, FlowAvail)`. `BufferAvail` is the
+room under `send_buffer_high_water`, and `FlowAvail` the room in the
+connection and stream windows. `fin` is latched only when the whole input
+fits, so the last octet carries the FIN. An empty `DataBin` with `fin`
+latches FIN alone.
+
+When the count is less than `DataLen`, the stream goes into
+`blocked_streams`, so that a later `stream_writable` event can fire. A
+window limit also queues DATA_BLOCKED or STREAM_DATA_BLOCKED through
+`nquic_protocol_streams:signal_blocked/4`. A buffer limit queues no frame.
 """.
 -spec send_stream_capped(nquic:stream_id(), iodata(), fin | nofin, state()) ->
     {ok, non_neg_integer(), state()} | {error, term()} | {error, term(), state()}.
@@ -999,18 +1020,21 @@ send_stream_capped(StreamID, DataBin, Fin, State) ->
             {error, Reason};
         {ok, StreamState0, Streams0} ->
             StreamState = nquic_frame_handler:ensure_stream_limits(StreamState0, State),
-            DataLen = iolist_size(DataBin),
-            queue_capped_dispatch(
-                check_send_flow(State, StreamState, 0),
-                StreamID,
-                DataBin,
-                DataLen,
-                Fin,
-                StreamState,
-                Streams0,
-                State
+            queue_capped(
+                iolist_size(DataBin), DataBin, Fin, StreamID, StreamState, Streams0, State
             )
     end.
+
+-spec signal_capped_limits(
+    [{conn_flow_control_blocked | stream_flow_control_blocked, non_neg_integer()}],
+    nquic:stream_id(),
+    state()
+) -> state().
+signal_capped_limits([], _StreamID, State) ->
+    State;
+signal_capped_limits([{Tag, Limit} | Rest], StreamID, State) ->
+    State1 = nquic_protocol_streams:signal_blocked(Tag, Limit, StreamID, State),
+    signal_capped_limits(Rest, StreamID, State1).
 
 -doc """
 True when the connection's socket has been `connect(2)`-bound to its
