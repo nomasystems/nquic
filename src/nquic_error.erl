@@ -243,6 +243,7 @@ non-HTTP QUIC consumer and independently releasable.
     | not_supported_in_mode
     | {missing_option, atom()}
     | {misplaced_option, atom()}
+    | {invalid_option, atom()}
     | {certfile, atom()}
     | {unsupported_cipher_suite, binary() | atom()}
     | {already_started, pid()}.

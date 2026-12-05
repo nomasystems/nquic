@@ -297,7 +297,7 @@ maybe_send_max_data(State) ->
 -spec maybe_send_max_stream_data(#stream_state{}, nquic_protocol:state()) ->
     {#stream_state{}, nquic_protocol:state()}.
 maybe_send_max_stream_data(StreamState, State) ->
-    Window = State#conn_state.local_params#transport_params.initial_max_stream_data_bidi_local,
+    Window = nquic_flow:stream_recv_window(StreamState#stream_state.stream_id, State),
     handle_max_stream_data(
         nquic_flow:maybe_update_stream_window(StreamState, Window), StreamState, State
     ).
@@ -340,8 +340,9 @@ respond_to_data_blocked(PeerLimit, State) ->
 -doc """
 Respond to a peer STREAM_DATA_BLOCKED frame (RFC 9000 §19.13).
 Per-stream analogue of `respond_to_data_blocked/2`: unconditionally
-advertise `max(recv_window, PeerLimit + initial_max_stream_data_bidi_local)`
-so a peer blocked on a stream limit is always granted headroom.
+advertise `max(recv_window, PeerLimit + Window)`, where `Window` is
+`nquic_flow:stream_recv_window/2` for the stream, so a peer blocked on a
+stream limit is always granted headroom.
 Unknown streams are ignored.
 """.
 -spec respond_to_stream_data_blocked(nquic:stream_id(), non_neg_integer(), nquic_protocol:state()) ->
@@ -350,8 +351,7 @@ respond_to_stream_data_blocked(StreamID, PeerLimit, State) ->
     SS0 = State#conn_state.streams_state,
     case maps:find(StreamID, SS0#conn_streams.streams) of
         {ok, Stream0} ->
-            Window =
-                State#conn_state.local_params#transport_params.initial_max_stream_data_bidi_local,
+            Window = nquic_flow:stream_recv_window(StreamID, State),
             Current = Stream0#stream_state.recv_window,
             Target = max(Current, PeerLimit + Window),
             Stream1 = Stream0#stream_state{recv_window = Target},

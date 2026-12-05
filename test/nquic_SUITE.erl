@@ -14,6 +14,8 @@
 -module(nquic_SUITE).
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include("nquic_conn.hrl").
+-include("nquic_transport.hrl").
 -compile([export_all, nowarn_export_all]).
 
 all() ->
@@ -26,7 +28,9 @@ all() ->
         session_ticket_notification_test,
         lib_reconnect_after_data_test,
         lib_reconnect_rapid_test,
-        client_terminate_closes_socket_test
+        client_terminate_closes_socket_test,
+        listen_flow_windows_test,
+        connect_flow_windows_test
     ].
 
 init_per_suite(Config) ->
@@ -350,3 +354,68 @@ find_project_root(Dir) ->
         true -> Dir;
         false -> find_project_root(filename:dirname(Dir))
     end.
+
+listen_flow_windows_test(_Config) ->
+    Windows = flow_windows(),
+    {Listener, Port} = start_listener(#{transport => Windows}),
+    {ClientDrv, ServerDrv, Helper} = establish(Port, Listener, flow_window_connect_opts(#{})),
+    ?assertEqual(Windows, peer_flow_windows(ClientDrv)),
+    ?assertEqual(
+        maps:get(initial_max_stream_data_bidi_remote, Windows),
+        new_bidi_send_limit(ClientDrv)
+    ),
+    close_pair(ClientDrv, ServerDrv, Helper),
+    ok = nquic:stop_listener(Listener).
+
+connect_flow_windows_test(_Config) ->
+    Windows = flow_windows(),
+    {Listener, Port} = start_listener(),
+    {ClientDrv, ServerDrv, Helper} = establish(
+        Port, Listener, flow_window_connect_opts(Windows)
+    ),
+    ?assertEqual(Windows, peer_flow_windows(ServerDrv)),
+    ?assertEqual(
+        maps:get(initial_max_stream_data_bidi_remote, Windows),
+        new_bidi_send_limit(ServerDrv)
+    ),
+    close_pair(ClientDrv, ServerDrv, Helper),
+    ok = nquic:stop_listener(Listener).
+
+flow_windows() ->
+    #{
+        initial_max_data => 70001,
+        initial_max_stream_data_bidi_local => 5003,
+        initial_max_stream_data_bidi_remote => 4096,
+        initial_max_stream_data_uni => 6007
+    }.
+
+flow_window_connect_opts(Transport) ->
+    #{
+        tls => #{alpn => [<<"h3">>], verify => verify_none},
+        transport => Transport,
+        timeout => 5000
+    }.
+
+peer_flow_windows(Drv) ->
+    {ok, #conn_state{remote_params = TP}} = nquic_ctx_driver:conn_state(Drv),
+    #{
+        initial_max_data => TP#transport_params.initial_max_data,
+        initial_max_stream_data_bidi_local =>
+            TP#transport_params.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote =>
+            TP#transport_params.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni => TP#transport_params.initial_max_stream_data_uni
+    }.
+
+new_bidi_send_limit(Drv) ->
+    {ok, SId} = nquic_ctx_driver:open_stream(Drv, #{type => bidi}),
+    {ok, Queued} = nquic_ctx_driver:send_capped_noflush(
+        Drv, SId, binary:copy(<<"a">>, 16384), nofin
+    ),
+    Queued.
+
+close_pair(ClientDrv, ServerDrv, Helper) ->
+    ok = nquic_ctx_driver:close(ClientDrv),
+    ok = nquic_ctx_driver:close(ServerDrv),
+    Helper ! stop,
+    ok.

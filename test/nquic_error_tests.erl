@@ -556,6 +556,7 @@ convention_contract_totality_test_() ->
         {opts, not_supported_in_mode},
         {opts, {missing_option, tls}},
         {opts, {misplaced_option, certfile}},
+        {opts, {invalid_option, initial_max_data}},
         {connect, econnrefused},
         {listen, eaddrinuse}
     ],
