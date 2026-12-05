@@ -20,7 +20,8 @@ frames when the available window drops below half the configured size.
     maybe_update_conn_window/2,
     maybe_update_stream_window/2,
     on_stream_data_received/4,
-    on_stream_data_sent/3
+    on_stream_data_sent/3,
+    stream_recv_window/2
 ]).
 
 -define(WINDOW_UPDATE_THRESHOLD_DIV, 2).
@@ -82,7 +83,7 @@ init_conn_limits(ConnState) ->
     ConnState#conn_state{flow = NewFlow, streams_state = NewSS}.
 
 -doc "Generate a MAX_DATA frame if the connection receive window is below half the target size.".
--spec maybe_update_conn_window(#conn_state{}, pos_integer()) ->
+-spec maybe_update_conn_window(#conn_state{}, non_neg_integer()) ->
     {ok, #conn_state{}, nquic_frame:t()} | false.
 maybe_update_conn_window(ConnState, WindowSize) ->
     #conn_state{flow = Flow} = ConnState,
@@ -123,7 +124,6 @@ check_stream_send(StreamState, Length) ->
 -spec init_stream_limits(#stream_state{}, #conn_state{}, bidi | uni) -> #stream_state{}.
 init_stream_limits(StreamState, ConnState, Type) ->
     #conn_state{
-        local_params = Local,
         remote_params = Remote,
         role = Role
     } = ConnState,
@@ -147,23 +147,33 @@ init_stream_limits(StreamState, ConnState, Type) ->
                 end
         end,
 
-    RecvWindow =
-        case
-            {Type,
-                nquic_frame_handler:is_locally_initiated(StreamState#stream_state.stream_id, Role)}
-        of
-            {bidi, true} -> Local#transport_params.initial_max_stream_data_bidi_local;
-            {bidi, false} -> Local#transport_params.initial_max_stream_data_bidi_remote;
-            {uni, _} -> Local#transport_params.initial_max_stream_data_uni
-        end,
-
     StreamState#stream_state{
         send_max_data = SendMax,
-        recv_window = RecvWindow
+        recv_window = stream_recv_window(StreamState#stream_state.stream_id, ConnState)
     }.
 
+-doc """
+Receive window that the local transport parameters give the stream
+`StreamID`: `initial_max_stream_data_bidi_local` for a bidirectional
+stream that this endpoint opened, `initial_max_stream_data_bidi_remote`
+for one that the peer opened, `initial_max_stream_data_uni` for a
+unidirectional stream.
+""".
+-spec stream_recv_window(nquic:stream_id(), #conn_state{}) -> non_neg_integer().
+stream_recv_window(StreamID, #conn_state{local_params = Local, role = Role}) ->
+    case
+        {
+            nquic_stream_manager:type(StreamID),
+            nquic_frame_handler:is_locally_initiated(StreamID, Role)
+        }
+    of
+        {bidi, true} -> Local#transport_params.initial_max_stream_data_bidi_local;
+        {bidi, false} -> Local#transport_params.initial_max_stream_data_bidi_remote;
+        {uni, _} -> Local#transport_params.initial_max_stream_data_uni
+    end.
+
 -doc "Generate a MAX_STREAM_DATA frame if the stream receive window is below half the target size.".
--spec maybe_update_stream_window(#stream_state{}, pos_integer()) ->
+-spec maybe_update_stream_window(#stream_state{}, non_neg_integer()) ->
     {ok, #stream_state{}, nquic_frame:t()} | false.
 maybe_update_stream_window(StreamState, WindowSize) ->
     #stream_state{
