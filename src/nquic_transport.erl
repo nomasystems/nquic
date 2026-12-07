@@ -9,11 +9,23 @@ connection ID management, and more.
 """.
 
 -include("nquic_transport.hrl").
--export([decode/2, encode/1]).
+-include("nquic_varint.hrl").
 
--export_type([params/0, preferred_address/0, version_information/0]).
+-export([decode/2, default_params/0, encode/1, with_flow_windows/2]).
+
+-export_type([
+    flow_window_key/0, flow_windows/0, params/0, preferred_address/0, version_information/0
+]).
 
 -type params() :: #transport_params{}.
+
+-type flow_window_key() ::
+    initial_max_data
+    | initial_max_stream_data_bidi_local
+    | initial_max_stream_data_bidi_remote
+    | initial_max_stream_data_uni.
+
+-type flow_windows() :: #{flow_window_key() => term()}.
 
 -type preferred_address() :: #{
     ipv4 := {inet:ip4_address(), inet:port_number()},
@@ -200,6 +212,11 @@ decode_loop(Bin, SenderRole, Acc, Seen) ->
             Error
     end.
 
+-doc "The transport parameters that an endpoint advertises when no option changes them.".
+-spec default_params() -> params().
+default_params() ->
+    #transport_params{}.
+
 -doc "Encode transport parameters to binary for the TLS handshake.".
 -spec encode(params()) -> binary().
 encode(Params) ->
@@ -363,3 +380,36 @@ validate_required(Params, Seen, SenderRole) ->
                     {ok, Params}
             end
     end.
+
+-doc """
+Set the flow control windows of `Params` from `Windows`.
+
+A key absent from `Windows` keeps the value of `Params`. Each value
+must be an integer from 0 to 2^62 - 1. Otherwise the result is
+`{error, Key}` for the first such key in term order.
+""".
+-spec with_flow_windows(flow_windows(), params()) -> {ok, params()} | {error, flow_window_key()}.
+with_flow_windows(Windows, Params) ->
+    case lists:sort([Key || Key := Value <- Windows, not is_flow_window(Value)]) of
+        [Key | _] ->
+            {error, Key};
+        [] ->
+            #transport_params{
+                initial_max_data = MaxData,
+                initial_max_stream_data_bidi_local = BidiLocal,
+                initial_max_stream_data_bidi_remote = BidiRemote,
+                initial_max_stream_data_uni = Uni
+            } = Params,
+            {ok, Params#transport_params{
+                initial_max_data = maps:get(initial_max_data, Windows, MaxData),
+                initial_max_stream_data_bidi_local =
+                    maps:get(initial_max_stream_data_bidi_local, Windows, BidiLocal),
+                initial_max_stream_data_bidi_remote =
+                    maps:get(initial_max_stream_data_bidi_remote, Windows, BidiRemote),
+                initial_max_stream_data_uni = maps:get(initial_max_stream_data_uni, Windows, Uni)
+            }}
+    end.
+
+-spec is_flow_window(term()) -> boolean().
+is_flow_window(Value) ->
+    is_integer(Value) andalso Value >= 0 andalso Value =< ?VARINT_MAX.

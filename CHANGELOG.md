@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `nquic_lib:send_capped/4` and `nquic_lib:send_capped_noflush/4`: queue the part of a piece that the flow control windows and the send buffer allow, and return the count of octets queued. FIN goes out with the last octet. A `{stream_writable, StreamId}` event follows a partial send. A window limit sends DATA_BLOCKED or STREAM_DATA_BLOCKED one time for each limit (RFC 9000 §4.1)
+- `initial_max_data`, `initial_max_stream_data_bidi_local`, `initial_max_stream_data_bidi_remote` and `initial_max_stream_data_uni` keys in the `transport` submap of `nquic:listen/2` and `nquic:connect/3`: the receive windows that the endpoint advertises (RFC 9000 §18.2). A bad value is `{error, {opts, {invalid_option, Key}}}`
+
+### Fixed
+
+- The MAX_STREAM_DATA that refreshes a stream window, and the answer to STREAM_DATA_BLOCKED, use the window of the stream type. They used `initial_max_stream_data_bidi_local` for every stream
 
 ## [1.2.0] - 2026-10-27
 

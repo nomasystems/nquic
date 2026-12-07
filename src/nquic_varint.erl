@@ -7,13 +7,15 @@ QUIC uses a variable-length encoding for integers up to 2^62 - 1.
 The two most significant bits indicate the encoding length: 1, 2, 4, or 8 bytes.
 """.
 
+-include("nquic_varint.hrl").
+
 -compile({inline, [decode/1, encode/1, safe_encode/1, size/1]}).
 
 -export([decode/1, encode/1, safe_encode/1, size/1]).
 
 -export_type([t/0]).
 
--type t() :: 0..16#3fffffffffffffff.
+-type t() :: 0..?VARINT_MAX.
 
 -doc "Decode a variable-length integer from the head of a binary.".
 -spec decode(binary()) -> {ok, t(), binary()} | {error, incomplete_binary}.
@@ -36,12 +38,12 @@ encode(I) when I =< 16383 ->
     <<1:2, I:14>>;
 encode(I) when I =< 1073741823 ->
     <<2:2, I:30>>;
-encode(I) when I =< 4611686018427387903 ->
+encode(I) when I =< ?VARINT_MAX ->
     <<3:2, I:62>>.
 
 -doc "Encode with overflow checking. Returns `{error, overflow}` for values >= 2^62.".
 -spec safe_encode(integer()) -> {ok, binary()} | {error, overflow}.
-safe_encode(I) when is_integer(I), I >= 0, I =< 4611686018427387903 ->
+safe_encode(I) when is_integer(I), I >= 0, I =< ?VARINT_MAX ->
     {ok, encode(I)};
 safe_encode(_) ->
     {error, overflow}.
@@ -51,4 +53,4 @@ safe_encode(_) ->
 size(I) when I >= 0, I =< 63 -> 1;
 size(I) when I =< 16383 -> 2;
 size(I) when I =< 1073741823 -> 4;
-size(I) when I =< 4611686018427387903 -> 8.
+size(I) when I =< ?VARINT_MAX -> 8.

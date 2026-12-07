@@ -110,3 +110,65 @@ get_port_dead_test() ->
 
 metrics_dead_test() ->
     ?assertMatch({error, _}, nquic:metrics(dead_pid())).
+
+flow_window_keys() ->
+    [
+        initial_max_data,
+        initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni
+    ].
+
+bad_window_values() ->
+    [-1, 1 bsl 62, 1.0, <<"1">>, undefined].
+
+tls_listen_opts() ->
+    #{
+        certfile => filename:join(conf_dir(), "server.pem"),
+        keyfile => filename:join(conf_dir(), "server.key")
+    }.
+
+listen_bad_flow_window_test_() ->
+    [
+        ?_assertEqual(
+            {error, {opts, {invalid_option, Key}}},
+            nquic:listen(0, #{tls => tls_listen_opts(), transport => #{Key => Value}})
+        )
+     || Key <- flow_window_keys(), Value <- bad_window_values()
+    ].
+
+connect_bad_flow_window_test_() ->
+    [
+        ?_assertEqual(
+            {error, {opts, {invalid_option, Key}}},
+            nquic:connect("127.0.0.1", 1, #{
+                tls => #{verify => verify_none}, transport => #{Key => Value}, timeout => 100
+            })
+        )
+     || Key <- flow_window_keys(), Value <- bad_window_values()
+    ].
+
+listen_flow_window_bounds_test() ->
+    Windows = maps:from_list(
+        lists:zip(flow_window_keys(), [0, (1 bsl 62) - 1, 0, (1 bsl 62) - 1])
+    ),
+    {ok, Listener} = nquic:listen(0, #{tls => tls_listen_opts(), transport => Windows}),
+    ?assertEqual(ok, nquic:stop_listener(Listener)).
+
+listen_misplaced_flow_window_test_() ->
+    [
+        ?_assertEqual(
+            {error, {opts, {misplaced_option, Key}}},
+            nquic:listen(0, #{tls => tls_listen_opts(), Key => 4096})
+        )
+     || Key <- flow_window_keys()
+    ].
+
+connect_misplaced_flow_window_test_() ->
+    [
+        ?_assertEqual(
+            {error, {opts, {misplaced_option, Key}}},
+            nquic:connect("127.0.0.1", 1, #{Key => 4096, timeout => 100})
+        )
+     || Key <- flow_window_keys()
+    ].

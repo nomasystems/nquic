@@ -158,6 +158,16 @@ the send buffer. Each turns a blocked stream into a
 check between recv turns: a `false` does not guarantee the next send
 fails, and a `true` can be stale before the owner acts on it.
 
+## Receive windows
+
+The `transport` submap of `listen/2` and `connect/3` sets the windows
+that the endpoint advertises to its peer: `initial_max_data` for the
+connection, and `initial_max_stream_data_bidi_local`,
+`initial_max_stream_data_bidi_remote` and `initial_max_stream_data_uni`
+for each stream type. See `t:transport_opts/0`. When less than half of
+the window of a stream type is free on a stream, the receiver moves the
+limit of that stream to two windows past the highest offset received.
+
 ## Datagrams
 
 RFC 9221 unreliable datagrams are supported when both peers
@@ -379,7 +389,22 @@ presents no server certificate, so `certfile`/`keyfile` are absent.
 
 -doc """
 Transport tuning submap shared by `listen/2` and `connect/3`:
-offload (GSO/GRO), pacing, datagram sizing, socket buffering.
+offload (GSO/GRO), pacing, datagram sizing, socket buffering, and the
+receive windows that the endpoint advertises.
+
+The window keys are the transport parameters of RFC 9000 Section 18.2.
+Each value is an integer from 0 to 2^62 - 1, in bytes. An absent key
+keeps the default.
+
+- `initial_max_data`: the connection window. Default 16777216.
+- `initial_max_stream_data_bidi_local`: the window of a bidirectional
+  stream that this endpoint opens. Default 1048576.
+- `initial_max_stream_data_bidi_remote`: the window of a bidirectional
+  stream that the peer opens. Default 1048576.
+- `initial_max_stream_data_uni`: the window of a unidirectional stream
+  that the peer opens. Default 1048576.
+
+A bad value is `{error, {opts, {invalid_option, Key}}}`.
 """.
 -type transport_opts() :: #{
     gso => boolean() | pos_integer(),
@@ -389,7 +414,11 @@ offload (GSO/GRO), pacing, datagram sizing, socket buffering.
     pacing_burst => pos_integer(),
     max_payload_size => pos_integer(),
     send_buffer => pos_integer(),
-    send_timeout => timeout()
+    send_timeout => timeout(),
+    initial_max_data => nquic_varint:t(),
+    initial_max_stream_data_bidi_local => nquic_varint:t(),
+    initial_max_stream_data_bidi_remote => nquic_varint:t(),
+    initial_max_stream_data_uni => nquic_varint:t()
 }.
 
 -doc """
@@ -534,9 +563,21 @@ connect(Host, Port, Opts) when is_map(Opts) ->
     max_payload_size,
     send_buffer,
     send_timeout,
+    initial_max_data,
+    initial_max_stream_data_bidi_local,
+    initial_max_stream_data_bidi_remote,
+    initial_max_stream_data_uni,
     congestion_control,
     slow_start
 ]).
+
+-define(FLOW_WINDOW_KEYS, [
+    initial_max_data,
+    initial_max_stream_data_bidi_local,
+    initial_max_stream_data_bidi_remote,
+    initial_max_stream_data_uni
+]).
+
 -doc false.
 -spec await_client_export(pid(), reference(), timeout()) ->
     {ok, ctx()} | {error, error_reason()}.
@@ -762,7 +803,7 @@ validate_connect_opts(Opts) when is_map(Opts) ->
                 send_timeout => infinity,
                 proactive_cids => false
             },
-            {ok, maps:merge(Defaults, flatten_opts(Opts))};
+            with_flow_windows(maps:merge(Defaults, flatten_opts(Opts)));
         Key ->
             nquic_error:opts({misplaced_option, Key})
     end.
@@ -788,10 +829,25 @@ validate_listen_opts(Opts) when is_map(Opts) ->
                         server_per_conn_fd => false,
                         version_preference => [1]
                     },
-                    {ok, maps:merge(Defaults, flatten_opts(Opts))};
+                    with_flow_windows(maps:merge(Defaults, flatten_opts(Opts)));
                 _ ->
                     nquic_error:opts({missing_option, tls})
             end;
         Key ->
             nquic_error:opts({misplaced_option, Key})
+    end.
+
+-spec with_flow_windows(map()) -> {ok, map()} | {error, nquic_error:error_reason()}.
+with_flow_windows(Opts) ->
+    case maps:with(?FLOW_WINDOW_KEYS, Opts) of
+        Windows when map_size(Windows) =:= 0 ->
+            {ok, Opts};
+        Windows ->
+            Base = maps:get(transport_params, Opts, nquic_transport:default_params()),
+            case nquic_transport:with_flow_windows(Windows, Base) of
+                {ok, Params} ->
+                    {ok, (maps:without(?FLOW_WINDOW_KEYS, Opts))#{transport_params => Params}};
+                {error, Key} ->
+                    nquic_error:opts({invalid_option, Key})
+            end
     end.
