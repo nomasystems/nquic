@@ -117,9 +117,56 @@ writable_events_follow_stream_order_test() ->
     {ok, Events, _} = max_data(2 * ?LARGE, State),
     ?assertEqual([{stream_writable, Id} || Id <- Ids], Events).
 
+fresh_stream_parked_at_zero_wakes_on_max_data_test() ->
+    {SId, State} = fresh_stream(exhausted_conn_window(state(#{conn_window => 4096}))),
+    {ok, 0, State1} = nquic_protocol:send_stream_capped(SId, <<"abc">>, nofin, State),
+    {ok, Events, State2} = max_data(2 * ?LARGE, State1),
+    ?assertEqual([{stream_writable, SId}], Events),
+    ?assertMatch({ok, 3, _}, nquic_protocol:send_stream_capped(SId, <<"abc">>, nofin, State2)).
+
+fresh_stream_refused_by_send_wakes_on_max_data_test() ->
+    {SId, State} = fresh_stream(exhausted_conn_window(state(#{conn_window => 4096}))),
+    {error, {conn_flow_control_blocked, 4096}, State1} =
+        nquic_protocol:send_stream(SId, <<"abc">>, nofin, State),
+    {ok, Events, _} = max_data(2 * ?LARGE, State1),
+    ?assertEqual([{stream_writable, SId}], Events).
+
+fresh_stream_refused_by_send_fin_wakes_on_max_data_test() ->
+    {SId, State} = fresh_stream(exhausted_conn_window(state(#{conn_window => 4096}))),
+    {error, {conn_flow_control_blocked, 4096}, State1} =
+        nquic_protocol:send_stream(SId, <<"abc">>, fin, State),
+    {ok, Events, _} = max_data(2 * ?LARGE, State1),
+    ?assertEqual([{stream_writable, SId}], Events).
+
+capped_refusal_before_peer_params_keeps_lazy_limits_test() ->
+    {SId, State} = fresh_stream(state(#{})),
+    {ok, 0, State1} = nquic_protocol:send_stream_capped(
+        SId, <<"abc">>, nofin, State#conn_state{remote_params = undefined}
+    ),
+    State2 = State1#conn_state{remote_params = #transport_params{}},
+    ?assertMatch({ok, 3, _}, nquic_protocol:send_stream_capped(SId, <<"abc">>, nofin, State2)).
+
+send_refusal_before_peer_params_keeps_lazy_limits_test() ->
+    {SId, State} = fresh_stream(state(#{})),
+    {error, {stream_flow_control_blocked, 0}, State1} = nquic_protocol:send_stream(
+        SId, <<"abc">>, nofin, State#conn_state{remote_params = undefined}
+    ),
+    State2 = State1#conn_state{remote_params = #transport_params{}},
+    ?assertMatch({ok, _}, nquic_protocol:send_stream(SId, <<"abc">>, nofin, State2)).
+
 %%%-----------------------------------------------------------------------------
 %% HELPERS
 %%%-----------------------------------------------------------------------------
+
+fresh_stream(#conn_state{streams_state = SS} = State) ->
+    State1 = State#conn_state{
+        remote_params = #transport_params{},
+        streams_state = SS#conn_streams{
+            next_bidi_stream = 4, next_uni_stream = 2, peer_max_streams_bidi = 16
+        }
+    },
+    {ok, SId, State2} = nquic_protocol:open_stream(#{type => bidi}, State1),
+    {SId, State2}.
 
 state(Opts) ->
     Stream = #stream_state{
