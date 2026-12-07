@@ -154,6 +154,10 @@ The owner's recv loop processes the inbound `MAX_DATA` and
 `MAX_STREAM_DATA` frames that reopen a window, and the ACKs that drain
 the send buffer. Each turns a blocked stream into a
 `{stream_writable, StreamId}` event.
+The events of one turn come in stream ID order, so an owner that sends
+in event order serves the oldest stream first. When many streams wait
+on the connection window, an owner that serves them in a fixed order of
+its own starves the streams at the end of that order.
 `nquic_lib:is_writable/2` is a point-in-time probe the owner can
 check between recv turns: a `false` does not guarantee the next send
 fails, and a `true` can be stale before the owner acts on it.
