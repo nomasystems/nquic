@@ -13,6 +13,11 @@ run of ack-eliciting packets is lost spanning at least
 `(SRTT + max(4 * RTTvar, kGranularity) + max_ack_delay) * 3` and both
 endpoints were sent after the first RTT sample. On detection the congestion
 controller's window collapses to `2 * max_datagram_size`.
+
+The pacer (RFC 9002 Section 7.7) is a leaky bucket that fills at
+`factor * cwnd / smoothed_rtt`. The bucket holds `burst_packets`
+packets, and at least 4 ms of that rate, so that a `pace` timer that
+fires up to 2 ms late with its 1 ms resolution loses no credit.
 """.
 
 -include("nquic_frame.hrl").
@@ -99,6 +104,7 @@ controller's window collapses to `2 * max_datagram_size`.
 -define(K_PERSISTENT_CONGESTION_THRESHOLD, 3).
 -define(K_PACING_FACTOR, 1.25).
 -define(K_PACING_BURST_PACKETS, 10).
+-define(K_PACING_MIN_BUCKET_US, 4_000).
 
 -record(pacer_state, {
     enabled = false :: boolean(),
@@ -967,7 +973,7 @@ pacer_advance(#pacer_state{} = P, CC, RTT, Now, Size) ->
             #pacer_state{factor = N, burst_packets = Burst} = P,
             MSS = nquic_cc:get_max_datagram_size(CC),
             Delta = round(Size * SRTT / (N * Cwnd)),
-            BurstCredit = Burst * MSS * SRTT div max(1, Cwnd),
+            BurstCredit = max(Burst * MSS * SRTT div max(1, Cwnd), ?K_PACING_MIN_BUCKET_US),
             Floor = Now - BurstCredit,
             Base =
                 case P#pacer_state.next_send_time of

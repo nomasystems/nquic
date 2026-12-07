@@ -554,6 +554,69 @@ pacer_check_blocks_when_next_send_time_in_future_test() ->
     },
     ?assertEqual({block, Future}, nquic_loss:pacer_check(State, NegNow)).
 
+pacer_keeps_the_credit_of_a_late_timer_wake_test() ->
+    Rtt = 20_000,
+    LateUs = 1_100,
+    {LS, PN, Now} = paced_past_slow_start(Rtt),
+    Cwnd = nquic_loss:get_cwnd(LS),
+    #{smoothed_rtt := SRTT} = nquic_loss:get_rtt_stats(LS),
+    Elapsed = 200_000,
+    Sent = timer_driven_sends(LS, PN, Now, Now + Elapsed, LateUs, 0),
+    ?assert(Sent / Elapsed >= Cwnd / SRTT).
+
+paced_past_slow_start(Rtt) ->
+    {LS0, PN0, T0} = grow_cwnd(nquic_loss:init(cubic, #{enabled => true}), 0, 0, Rtt),
+    Lossy = 200,
+    LS1 = sent_at(LS0, PN0, Lossy, T0),
+    {ok, LS2, _, [_ | _]} = nquic_loss:on_ack_received(
+        LS1, application, [{PN0 + 10, PN0 + Lossy - 1}], 0, T0 + Rtt, 0
+    ),
+    PN1 = PN0 + Lossy,
+    Count = nquic_loss:get_cwnd(LS2) div 1200,
+    LS3 = sent_at(LS2, PN1, Count, T0 + Rtt),
+    {ok, LS4, _, []} = nquic_loss:on_ack_received(
+        LS3, application, [{PN1, PN1 + Count - 1}], 0, T0 + 2 * Rtt, 0
+    ),
+    {LS4, PN1 + Count, T0 + 2 * Rtt}.
+
+grow_cwnd(LS, PN, T, Rtt) ->
+    case nquic_loss:get_cwnd(LS) >= 3_000_000 of
+        true ->
+            {LS, PN, T};
+        false ->
+            Count = nquic_loss:get_cwnd(LS) div 1200,
+            LS1 = sent_at(LS, PN, Count, T),
+            {ok, LS2, _, _} = nquic_loss:on_ack_received(
+                LS1, application, [{PN, PN + Count - 1}], 0, T + Rtt, 0
+            ),
+            grow_cwnd(LS2, PN + Count, T + Rtt, Rtt)
+    end.
+
+timer_driven_sends(_LS, _PN, Now, End, _LateUs, Sent) when Now >= End ->
+    Sent;
+timer_driven_sends(LS, PN, Now, End, LateUs, Sent) ->
+    {LS1, PN1, Sent1} = chunks_while_paced(LS, PN, Now, Sent),
+    WaitUs = max(0, nquic_loss:pacer_next_send_time(LS1) - Now),
+    WakeMs = max(1, (WaitUs + 999) div 1000),
+    timer_driven_sends(LS1, PN1, Now + WakeMs * 1000 + LateUs, End, LateUs, Sent1).
+
+chunks_while_paced(LS, PN, Now, Sent) ->
+    Chunk = 131_072 div 1200,
+    case nquic_loss:pacer_check(LS, Now) of
+        pass ->
+            chunks_while_paced(sent_at(LS, PN, Chunk, Now), PN + Chunk, Now, Sent + Chunk * 1200);
+        {block, _} ->
+            {LS, PN, Sent}
+    end.
+
+sent_at(LS, PN, Count, Time) ->
+    Frames = [#stream{stream_id = 0, offset = 0, length = 0, data = <<>>}],
+    lists:foldl(
+        fun(N, Acc) -> nquic_loss:on_packet_sent(Acc, application, N, Frames, Time, 1200) end,
+        LS,
+        lists:seq(PN, PN + Count - 1)
+    ).
+
 ref_acked_pns(SentBuf, Ranges) ->
     InRange = fun(PN) ->
         lists:any(fun({L, H}) -> PN >= L andalso PN =< H end, Ranges)
