@@ -335,7 +335,7 @@ stream_statem_send_with_fin_test() ->
     ?assert(State1#stream_state.pending_send_fin).
 
 stream_statem_send_closed_test() ->
-    State = #stream_state{stream_id = 0, type = bidi, send_state = fin_sent},
+    State = #stream_state{stream_id = 0, type = bidi, send_state = data_sent},
     ?assertMatch({error, stream_closed}, nquic_stream_statem:handle_send(State, <<"data">>, false)).
 
 stream_statem_recv_contiguous_test() ->
