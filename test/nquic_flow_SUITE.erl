@@ -18,7 +18,8 @@ all() ->
         unread_streams_stop_at_conn_window_test,
         read_at_window_edge_releases_sender_test,
         reset_returns_credit_to_other_stream_test,
-        stop_sending_returns_credit_test
+        stop_sending_returns_credit_test,
+        fresh_stream_parked_at_zero_wakes_on_read_test
     ].
 
 init_per_suite(Config) ->
@@ -151,7 +152,7 @@ reset_returns_credit_to_other_stream_test(_Config) ->
         B = open_bidi(Client),
         ?assertEqual(0, push(Client, B, 1000)),
         ok = nquic_ctx_driver:reset_stream(Client, A, 1),
-        ok = wait_until(fun() -> nquic_ctx_driver:is_writable(Client, B) end),
+        ok = nquic_ctx_driver:await_writable(Client, B, ?DEADLINE_MS),
         ?assertEqual({ok, 1000}, nquic_ctx_driver:send_capped(Client, B, payload(1000), nofin))
     end).
 
@@ -169,7 +170,23 @@ stop_sending_returns_credit_test(_Config) ->
         ok = nquic_ctx_driver:stop_sending(Server, A, 42),
         ?assertEqual(0, buffered(Server, A)),
         ok = wait_until(fun() -> send_state(Client, A) =/= send end),
-        ok = wait_until(fun() -> nquic_ctx_driver:is_writable(Client, B) end),
+        ok = nquic_ctx_driver:await_writable(Client, B, ?DEADLINE_MS),
+        ?assertEqual({ok, 1000}, nquic_ctx_driver:send_capped(Client, B, payload(1000), nofin))
+    end).
+
+fresh_stream_parked_at_zero_wakes_on_read_test(_Config) ->
+    Transport = #{
+        initial_max_data => ?WINDOW, initial_max_stream_data_bidi_remote => ?LARGE_WINDOW
+    },
+    with_pair(Transport, fun(Client, Server) ->
+        {ok, A} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
+        {ok, ?WINDOW} = nquic_ctx_driver:send_capped(Client, A, payload(?WINDOW), nofin),
+        ok = wait_until(fun() -> buffered(Server, A) =:= ?WINDOW end),
+        B = open_bidi(Client),
+        ?assertEqual({ok, 0}, nquic_ctx_driver:send_capped(Client, B, payload(1000), nofin)),
+        {ok, Data, nofin} = nquic_ctx_driver:recv(Server, A, ?DEADLINE_MS),
+        ?assertEqual(?WINDOW, byte_size(Data)),
+        ok = nquic_ctx_driver:await_writable(Client, B, ?DEADLINE_MS),
         ?assertEqual({ok, 1000}, nquic_ctx_driver:send_capped(Client, B, payload(1000), nofin))
     end).
 

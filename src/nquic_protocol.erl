@@ -228,9 +228,10 @@ close_stream(StreamID, State) ->
     state()
 ) -> {ok, state()} | {error, term()} | {error, term(), state()}.
 dispatch_send_flow(
-    {blocked, Tag, Limit}, StreamID, _DataBin, _Fin, _StreamState, _Streams0, _DataLen, State
+    {blocked, Tag, Limit}, StreamID, _DataBin, _Fin, StreamState, Streams0, _DataLen, State
 ) ->
-    {error, {Tag, Limit}, nquic_protocol_streams:signal_blocked(Tag, Limit, StreamID, State)};
+    State1 = store_stream(StreamID, StreamState, Streams0, State),
+    {error, {Tag, Limit}, nquic_protocol_streams:signal_blocked(Tag, Limit, StreamID, State1)};
 dispatch_send_flow(ok, StreamID, DataBin, Fin, StreamState, Streams0, DataLen, State) ->
     case can_emit_inline(StreamState, DataLen, State) of
         true ->
@@ -824,8 +825,8 @@ queue_capped(DataLen, DataBin, Fin, StreamID, StreamState, Streams0, State) ->
 -spec queue_capped_head(
     non_neg_integer(), iodata(), boolean(), nquic:stream_id(), #stream_state{}, map(), state()
 ) -> {ok, non_neg_integer(), state()} | {error, term(), state()}.
-queue_capped_head(0, _DataBin, false, _StreamID, _StreamState, _Streams0, State) ->
-    {ok, 0, State};
+queue_capped_head(0, _DataBin, false, StreamID, StreamState, Streams0, State) ->
+    {ok, 0, store_stream(StreamID, StreamState, Streams0, State)};
 queue_capped_head(QueueLen, DataBin, IsFin, StreamID, StreamState, Streams0, State) ->
     <<Head:QueueLen/binary, _/binary>> = iolist_to_binary(DataBin),
     case nquic_stream_statem:handle_send(StreamState, Head, IsFin) of
@@ -1092,6 +1093,15 @@ send path through `socket:send/2` instead of `sendto`.
 """.
 -spec socket_connected(state()) -> boolean().
 socket_connected(#conn_state{socket_connected = Connected}) -> Connected.
+
+-spec store_stream(
+    nquic:stream_id(), #stream_state{}, #{nquic:stream_id() => #stream_state{}}, state()
+) -> state().
+store_stream(_StreamID, _StreamState, _Streams0, #conn_state{remote_params = undefined} = State) ->
+    %% A stored send limit of 0 stops ensure_stream_limits/2 from setting the peer limit later.
+    State;
+store_stream(StreamID, StreamState, Streams0, #conn_state{streams_state = SS} = State) ->
+    State#conn_state{streams_state = SS#conn_streams{streams = Streams0#{StreamID => StreamState}}}.
 
 -spec update_recv_anti_amp_ecn(non_neg_integer(), nquic_socket:ecn_mark(), state()) -> state().
 update_recv_anti_amp_ecn(_Size, ECN, #conn_state{role = client, recv_ecn = ECN} = State) ->
