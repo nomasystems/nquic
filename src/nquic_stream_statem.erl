@@ -10,7 +10,7 @@ and the send state transitions (ready -> send -> data_sent).
 
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
--export([discard_recv/2, handle_recv/2, handle_send/3, new/2, stop_recv/1]).
+-export([check_send/2, discard_recv/2, handle_recv/2, handle_send/3, new/2, stop_recv/1]).
 
 -export_type([recv_state/0, send_state/0]).
 
@@ -67,6 +67,28 @@ buffer_data(State, Offset, Data, Fin) ->
     #stream_state{recv_buffer = Buffer} = State,
     NewBuffer = add_to_buffer(Buffer, Offset, Data, Fin),
     {ok, State#stream_state{recv_buffer = NewBuffer}}.
+
+-doc """
+Check that the send side of a stream takes `Size` more octets.
+
+The send side takes data in `ready`, and in `send` until a FIN is
+latched. After a FIN it takes only an empty piece, which changes nothing,
+because the final size of a stream must not change (RFC 9000 Section 4.5).
+Returns `{error, stream_closed}` for every other piece.
+""".
+-spec check_send(#stream_state{}, non_neg_integer()) -> ok | {error, stream_closed}.
+check_send(#stream_state{send_state = ready}, _Size) ->
+    ok;
+check_send(#stream_state{send_state = send, pending_send_fin = false}, _Size) ->
+    ok;
+check_send(#stream_state{send_state = send, pending_send_fin = true}, 0) ->
+    ok;
+check_send(#stream_state{send_state = send, pending_send_fin = true}, _Size) ->
+    {error, stream_closed};
+check_send(#stream_state{send_state = SState}, _Size) when
+    SState =:= data_sent; SState =:= data_recvd; SState =:= reset_sent; SState =:= reset_recvd
+->
+    {error, stream_closed}.
 
 -spec classify_offset(non_neg_integer(), non_neg_integer()) -> contiguous | overlap | gap.
 classify_offset(BufOff, RecvOffset) when BufOff =:= RecvOffset -> contiguous;
@@ -186,17 +208,14 @@ can be split to fit the path MTU and the congestion window. Advancing
 `send_offset` here (rather than at drain time) keeps the existing
 flow-control checks honest: they already treat `send_offset` as
 "bytes committed to the stream", which is what we want.
-Returns `{error, stream_closed}` when the send-side is already terminal
-(`data_sent`, `data_recvd`, `reset_sent`, `reset_recvd`).
+Returns `{error, stream_closed}` when `check_send/2` refuses the piece.
 """.
 -spec handle_send(#stream_state{}, iodata(), boolean()) ->
-    {ok, #stream_state{}} | {error, term()}.
+    {ok, #stream_state{}} | {error, stream_closed}.
 handle_send(State, Data, Fin) ->
-    #stream_state{send_state = SState} = State,
-    case SState of
-        ready -> {ok, enqueue_send(State#stream_state{send_state = send}, Data, Fin)};
-        send -> {ok, enqueue_send(State, Data, Fin)};
-        _ -> {error, stream_closed}
+    case check_send(State, iolist_size(Data)) of
+        ok -> {ok, enqueue_send(State#stream_state{send_state = send}, Data, Fin)};
+        {error, stream_closed} = Error -> Error
     end.
 
 -spec is_fin_chunk({binary(), boolean()}) -> boolean().

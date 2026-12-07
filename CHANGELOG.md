@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The MAX_STREAM_DATA that refreshes a stream window, and the answer to STREAM_DATA_BLOCKED, use the window of the stream type. They used `initial_max_stream_data_bidi_local` for every stream
 - A DATA_BLOCKED or STREAM_DATA_BLOCKED near 2^62 no longer crashes the owner with a limit that does not fit in a varint. Every limit is capped at 2^62-1
+- The send calls refuse data after a FIN on the same stream with `stream_closed`, whether the FIN is still queued or already sent. They queued the data past the final size of the stream, and the peer closed the connection with FINAL_SIZE_ERROR (RFC 9000 §4.5). An empty piece with FIN is still accepted
+- The send calls and `close_stream/2` refuse a unidirectional stream that the peer opened, and a peer stream that the peer has not opened, with `stream_state_error` (RFC 9000 §19.8). A stream that is closed and reclaimed gives `stream_closed`. They opened a stream with that ID
 
 ## [1.2.0] - 2026-10-27
 

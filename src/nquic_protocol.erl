@@ -200,9 +200,7 @@ reaches the `data_sent` state.
 -spec close_stream(nquic:stream_id(), state()) ->
     {ok, state()} | {error, term()}.
 close_stream(StreamID, State) ->
-    #conn_state{streams_state = SS, role = Role} = State,
-    #conn_streams{streams = Streams} = SS,
-    case nquic_stream_manager:get_or_create(StreamID, Streams, Role) of
+    case send_lookup(StreamID, State) of
         {ok, StreamState0, Streams0} ->
             StreamState = nquic_frame_handler:ensure_stream_limits(StreamState0, State),
             case nquic_stream_statem:handle_send(StreamState, <<>>, true) of
@@ -261,16 +259,21 @@ dispatch_send_lookup({error, Reason}, _StreamID, _DataBin, _Fin, _State) ->
 dispatch_send_lookup({ok, StreamState0, Streams0}, StreamID, DataBin, Fin, State) ->
     StreamState = nquic_frame_handler:ensure_stream_limits(StreamState0, State),
     DataLen = iolist_size(DataBin),
-    dispatch_send_flow(
-        check_send_flow(State, StreamState, DataLen),
-        StreamID,
-        DataBin,
-        Fin,
-        StreamState,
-        Streams0,
-        DataLen,
-        State
-    ).
+    case nquic_stream_statem:check_send(StreamState, DataLen) of
+        ok ->
+            dispatch_send_flow(
+                check_send_flow(State, StreamState, DataLen),
+                StreamID,
+                DataBin,
+                Fin,
+                StreamState,
+                Streams0,
+                DataLen,
+                State
+            );
+        {error, stream_closed} = Error ->
+            Error
+    end.
 
 -spec do_flush(all | control, state()) ->
     {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
@@ -714,6 +717,25 @@ add_pacer_timer(NextUs, {ok, State}) ->
 add_pacer_timer(NextUs, {ok, Packets, State, Actions}) ->
     {ok, Packets, State, [pacer_timer_action(NextUs) | Actions]}.
 
+-spec open_send_stream(nquic:stream_id(), state()) ->
+    {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
+    | {error, nquic_error:any_reason()}.
+open_send_stream(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
+    case nquic_protocol_streams_lifecycle:is_closed_stream(StreamID, State) of
+        true ->
+            {error, stream_closed};
+        false ->
+            case peer_stream_unopened(StreamID, Role, SS) of
+                true -> {error, stream_state_error};
+                false -> nquic_stream_manager:get_or_create(StreamID, SS#conn_streams.streams, Role)
+            end
+    end.
+
+-spec peer_stream_unopened(nquic:stream_id(), client | server, #conn_streams{}) -> boolean().
+peer_stream_unopened(StreamID, Role, #conn_streams{max_peer_bidi_stream_id = Max}) ->
+    not nquic_frame_handler:is_locally_initiated(StreamID, Role) andalso
+        (Max =:= undefined orelse StreamID > Max).
+
 -spec pacer_timer_action(integer()) -> {set_timer, pace, pos_integer()}.
 pacer_timer_action(NextUs) ->
     Now = monotonic_us(),
@@ -776,10 +798,6 @@ pto_space(#conn_state{loss_state = LS, crypto = #conn_crypto{keys = Keys}}) ->
     map(),
     state()
 ) -> {ok, non_neg_integer(), state()} | {error, term(), state()}.
-queue_capped(_DataLen, _DataBin, _Fin, _StreamID, #stream_state{send_state = SState}, _, State) when
-    SState =/= ready, SState =/= send
-->
-    {error, stream_closed, State};
 queue_capped(0, _DataBin, nofin, _StreamID, _StreamState, _Streams0, State) ->
     {ok, 0, State};
 queue_capped(0, DataBin, fin, StreamID, StreamState, Streams0, State) ->
@@ -992,14 +1010,7 @@ element.
 -spec send_stream(nquic:stream_id(), iodata(), fin | nofin, state()) ->
     {ok, state()} | {error, term()} | {error, term(), state()}.
 send_stream(StreamID, DataBin, Fin, State) ->
-    #conn_state{streams_state = #conn_streams{streams = Streams}, role = Role} = State,
-    dispatch_send_lookup(
-        nquic_stream_manager:get_or_create(StreamID, Streams, Role),
-        StreamID,
-        DataBin,
-        Fin,
-        State
-    ).
+    dispatch_send_lookup(send_lookup(StreamID, State), StreamID, DataBin, Fin, State).
 
 -doc """
 Queue the first octets of `DataBin` that the windows and the send buffer
@@ -1019,15 +1030,47 @@ window limit also queues DATA_BLOCKED or STREAM_DATA_BLOCKED through
 -spec send_stream_capped(nquic:stream_id(), iodata(), fin | nofin, state()) ->
     {ok, non_neg_integer(), state()} | {error, term()} | {error, term(), state()}.
 send_stream_capped(StreamID, DataBin, Fin, State) ->
-    #conn_state{streams_state = #conn_streams{streams = Streams}, role = Role} = State,
-    case nquic_stream_manager:get_or_create(StreamID, Streams, Role) of
+    case send_lookup(StreamID, State) of
         {error, Reason} ->
             {error, Reason};
         {ok, StreamState0, Streams0} ->
             StreamState = nquic_frame_handler:ensure_stream_limits(StreamState0, State),
-            queue_capped(
-                iolist_size(DataBin), DataBin, Fin, StreamID, StreamState, Streams0, State
-            )
+            DataLen = iolist_size(DataBin),
+            case nquic_stream_statem:check_send(StreamState, DataLen) of
+                ok ->
+                    queue_capped(DataLen, DataBin, Fin, StreamID, StreamState, Streams0, State);
+                {error, stream_closed} ->
+                    {error, stream_closed, State}
+            end
+    end.
+
+-doc """
+Find the stream that a send names, or open it.
+
+A stream that the local endpoint cannot send on is refused (RFC 9000
+Sections 2.1 and 19.8):
+
+- A unidirectional stream that the peer opened, and a peer stream that
+  the peer has not opened, give `stream_state_error`. A peer stream is
+  open when its ID is at most the highest peer ID received, because the
+  peer opens streams of a type in order.
+- A stream that is closed and reclaimed gives `stream_closed`.
+
+Any other stream ID not in the map is opened with
+`nquic_stream_manager:get_or_create/3`.
+""".
+-spec send_lookup(nquic:stream_id(), state()) ->
+    {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
+    | {error, nquic_error:any_reason()}.
+send_lookup(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
+    #conn_streams{streams = Streams} = SS,
+    case {nquic_frame_handler:i_can_send(StreamID, Role), maps:find(StreamID, Streams)} of
+        {false, _} ->
+            {error, stream_state_error};
+        {true, {ok, StreamState}} ->
+            {ok, StreamState, Streams};
+        {true, error} ->
+            open_send_stream(StreamID, State)
     end.
 
 -spec signal_capped_limits(

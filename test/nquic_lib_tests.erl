@@ -869,6 +869,97 @@ send_capped_invalid_stream_id_returns_error_test() ->
         {error, invalid_stream_id}, nquic_lib:send_capped_noflush(Ctx, StreamId, <<"x">>, nofin)
     ).
 
+data_after_latched_fin_refused_test() ->
+    {ok, StreamId, Ctx1} = nquic_lib:open_stream(make_ctx(), #{type => bidi}),
+    {ok, Ctx2} = nquic_lib:send_fin_noflush(Ctx1, StreamId, <<"abc">>),
+    ?assertEqual({error, stream_closed}, nquic_lib:send(Ctx2, StreamId, <<"def">>)),
+    ?assertEqual({error, stream_closed}, nquic_lib:send_fin(Ctx2, StreamId, <<"def">>)),
+    ?assertEqual({error, stream_closed}, nquic_lib:send_fin_noflush(Ctx2, StreamId, <<"def">>)),
+    ?assertMatch(
+        {error, stream_closed, _}, nquic_lib:send_capped(Ctx2, StreamId, <<"def">>, nofin)
+    ),
+    ?assertMatch(
+        {error, stream_closed, _}, nquic_lib:send_capped_noflush(Ctx2, StreamId, <<"def">>, fin)
+    ).
+
+data_after_latched_fin_refused_when_window_is_full_test() ->
+    {ok, StreamId, Ctx1} = nquic_lib:open_stream(make_ctx(), #{type => bidi}),
+    Window = binary:copy(<<"a">>, 65_536),
+    {ok, Ctx2} = nquic_lib:send_fin_noflush(Ctx1, StreamId, Window),
+    ?assertEqual({error, stream_closed}, nquic_lib:send(Ctx2, StreamId, <<"def">>)),
+    ?assertMatch(
+        {error, stream_closed, _}, nquic_lib:send_capped(Ctx2, StreamId, <<"def">>, nofin)
+    ).
+
+fin_alone_after_latched_fin_allowed_test() ->
+    {ok, StreamId, Ctx1} = nquic_lib:open_stream(make_ctx(), #{type => bidi}),
+    {ok, Ctx2} = nquic_lib:send_fin_noflush(Ctx1, StreamId, <<"abc">>),
+    ?assertMatch({ok, _}, nquic_lib:send_fin_noflush(Ctx2, StreamId, <<>>)),
+    ?assertMatch({ok, 0, _}, nquic_lib:send_capped_noflush(Ctx2, StreamId, <<>>, fin)),
+    ?assertMatch({ok, _}, nquic_protocol:close_stream(StreamId, nquic_ctx:state(Ctx2))).
+
+data_after_emitted_fin_refused_test() ->
+    State0 = (make_state())#conn_state{
+        crypto = #conn_crypto{keys = #{application => #{}}},
+        max_payload_size = 1200
+    },
+    {ok, StreamId, State1} = nquic_protocol:open_stream(#{type => bidi}, State0),
+    {ok, State2} = nquic_protocol:send_stream(StreamId, <<"abc">>, fin, State1),
+    ?assertMatch(
+        #{StreamId := #stream_state{send_state = data_sent}},
+        State2#conn_state.streams_state#conn_streams.streams
+    ),
+    ?assertEqual(
+        {error, stream_closed}, nquic_protocol:send_stream(StreamId, <<"def">>, nofin, State2)
+    ).
+
+peer_uni_stream_send_refused_test() ->
+    State0 = make_state(),
+    SS0 = State0#conn_state.streams_state,
+    State = State0#conn_state{
+        streams_state = SS0#conn_streams{
+            streams = #{3 => nquic_stream_statem:new(3, uni)},
+            max_peer_uni_stream_id = 3
+        }
+    },
+    assert_send_refused(stream_state_error, make_ctx_with_state(State), 3).
+
+peer_uni_stream_not_opened_send_refused_test() ->
+    assert_send_refused(stream_state_error, make_ctx(), 3).
+
+peer_bidi_stream_not_opened_send_refused_test() ->
+    assert_send_refused(stream_state_error, make_ctx(), 1).
+
+peer_bidi_stream_opened_below_highest_send_allowed_test() ->
+    State0 = make_state(),
+    SS0 = State0#conn_state.streams_state,
+    State = State0#conn_state{streams_state = SS0#conn_streams{max_peer_bidi_stream_id = 5}},
+    ?assertMatch(
+        {ok, 3, _}, nquic_lib:send_capped_noflush(make_ctx_with_state(State), 1, <<"abc">>, nofin)
+    ).
+
+reclaimed_local_stream_send_refused_test() ->
+    State0 = make_state(),
+    SS0 = State0#conn_state.streams_state,
+    State = State0#conn_state{streams_state = SS0#conn_streams{next_bidi_stream = 4}},
+    assert_send_refused(stream_closed, make_ctx_with_state(State), 0).
+
+reclaimed_peer_stream_send_refused_test() ->
+    State0 = make_state(),
+    SS0 = State0#conn_state.streams_state,
+    State = State0#conn_state{
+        streams_state = SS0#conn_streams{max_peer_bidi_stream_id = 1, closed_peer_bidi_wm = 1}
+    },
+    assert_send_refused(stream_closed, make_ctx_with_state(State), 1).
+
+assert_send_refused(Reason, Ctx, StreamId) ->
+    ?assertEqual({error, Reason}, nquic_lib:send(Ctx, StreamId, <<"def">>)),
+    ?assertEqual({error, Reason}, nquic_lib:send_fin(Ctx, StreamId, <<"def">>)),
+    ?assertEqual({error, Reason}, nquic_lib:send_fin_noflush(Ctx, StreamId, <<"def">>)),
+    ?assertEqual({error, Reason}, nquic_lib:send_capped(Ctx, StreamId, <<"def">>, nofin)),
+    ?assertEqual({error, Reason}, nquic_lib:send_capped_noflush(Ctx, StreamId, <<"def">>, fin)),
+    ?assertEqual({error, Reason}, nquic_lib:close_stream(Ctx, StreamId)).
+
 make_state() ->
     #conn_state{
         role = client,
