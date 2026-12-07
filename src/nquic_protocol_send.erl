@@ -1214,6 +1214,8 @@ retransmit_frame(#data_blocked{limit = Limit}, _Space, State) ->
     retransmit_data_blocked(Limit, State);
 retransmit_frame(#stream_data_blocked{stream_id = StreamID, limit = Limit}, _Space, State) ->
     retransmit_stream_data_blocked(StreamID, Limit, State);
+retransmit_frame(#stop_sending{stream_id = StreamID} = Frame, _Space, State) ->
+    retransmit_stop_sending(StreamID, Frame, State);
 retransmit_frame(#max_streams{is_uni = IsUni, max_streams = Lost}, _Space, State) ->
     retransmit_max_streams(IsUni, Lost, State);
 retransmit_frame(#streams_blocked{is_uni = IsUni, limit = Limit}, _Space, State) ->
@@ -1279,6 +1281,18 @@ retransmit_max_streams(true, Lost, State) ->
             },
             State1#conn_state{streams_state = SS1};
         false ->
+            State
+    end.
+
+-spec retransmit_stop_sending(nquic:stream_id(), #stop_sending{}, nquic_protocol:state()) ->
+    nquic_protocol:state().
+retransmit_stop_sending(StreamID, Frame, State) ->
+    Streams = (State#conn_state.streams_state)#conn_streams.streams,
+    case maps:find(StreamID, Streams) of
+        {ok, #stream_state{recv_stopped = true, recv_state = recv}} ->
+            {ok, State1} = nquic_protocol_send_queues:queue_app_frame(Frame, State),
+            State1;
+        _ ->
             State
     end.
 

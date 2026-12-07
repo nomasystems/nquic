@@ -52,7 +52,8 @@
     send_datagram/2,
     send_fin/3,
     send_fin/4,
-    sockname/1
+    sockname/1,
+    stop_sending/3
 ]).
 
 -export([init_accept/3, init_connect/4]).
@@ -191,6 +192,11 @@ close_stream(Drv, StreamId) ->
 -spec reset_stream(driver(), nquic:stream_id(), non_neg_integer()) -> ok | {error, term()}.
 reset_stream(Drv, StreamId, ErrorCode) ->
     call(Drv, {reset_stream, StreamId, ErrorCode}).
+
+-doc "Ask the peer to stop sending on a stream. Mirrors `nquic_lib:stop_sending/3'.".
+-spec stop_sending(driver(), nquic:stream_id(), non_neg_integer()) -> ok | {error, term()}.
+stop_sending(Drv, StreamId, ErrorCode) ->
+    call(Drv, {stop_sending, StreamId, ErrorCode}).
 
 -doc "Point-in-time stream writability. Mirrors `nquic_lib:is_writable/2'.".
 -spec is_writable(driver(), nquic:stream_id()) -> boolean().
@@ -480,6 +486,15 @@ handle_call({close_stream, StreamId}, From, #st{ctx = Ctx} = St) ->
     end;
 handle_call({reset_stream, StreamId, ErrorCode}, From, #st{ctx = Ctx} = St) ->
     case nquic_lib:reset_stream(Ctx, StreamId, ErrorCode) of
+        {ok, Ctx1} ->
+            reply(From, ok),
+            St#st{ctx = Ctx1};
+        {error, Reason} ->
+            reply(From, {error, Reason}),
+            St
+    end;
+handle_call({stop_sending, StreamId, ErrorCode}, From, #st{ctx = Ctx} = St) ->
+    case nquic_lib:stop_sending(Ctx, StreamId, ErrorCode) of
         {ok, Ctx1} ->
             reply(From, ok),
             St#st{ctx = Ctx1};

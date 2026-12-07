@@ -10,7 +10,15 @@ and the send state transitions (ready -> send -> data_sent).
 
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
--export([handle_recv/2, handle_send/3, new/2]).
+-export([discard_recv/2, handle_recv/2, handle_send/3, new/2, stop_recv/1]).
+
+-export_type([recv_state/0, send_state/0]).
+
+-doc "Receive side states of a stream (RFC 9000 Section 3.2).".
+-type recv_state() :: recv | size_known | data_recvd | reset_recvd | data_read | reset_read.
+
+-doc "Send side states of a stream (RFC 9000 Section 3.1).".
+-type send_state() :: ready | send | data_sent | data_recvd | reset_sent | reset_recvd.
 
 -spec add_to_buffer(
     gb_trees:tree(non_neg_integer(), {binary(), boolean()}),
@@ -97,6 +105,30 @@ continue_incoming(#stream_state{recv_offset = RecvOffset} = State, Offset, Data,
     {TrimmedOffset, TrimmedData} = trim_data(Offset, Data, RecvOffset),
     apply_chunk(byte_size(TrimmedData), TrimmedOffset, TrimmedData, Fin, State).
 
+-doc """
+Process an incoming STREAM frame on a stream that the application stopped
+reading. Tracks the offsets and the FIN, and keeps no data.
+""".
+-spec discard_recv(#stream_state{}, nquic_frame:t()) ->
+    {ok, #stream_state{}} | {error, nquic_error:any_reason()}.
+discard_recv(
+    #stream_state{recv_state = recv, recv_offset = RecvOffset},
+    #stream{offset = Offset, data = Data, fin = true}
+) when Offset + byte_size(Data) < RecvOffset ->
+    {error, final_size_error};
+discard_recv(
+    #stream_state{recv_state = recv, recv_offset = RecvOffset} = State,
+    #stream{offset = Offset, data = Data, fin = Fin}
+) ->
+    {ok, State#stream_state{
+        recv_offset = max(RecvOffset, Offset + byte_size(Data)),
+        recv_state = recv_state_after(Fin)
+    }};
+discard_recv(#stream_state{recv_state = size_known} = State, #stream{} = Frame) ->
+    handle_incoming_chunk(State, Frame);
+discard_recv(State, _) ->
+    {ok, State}.
+
 -spec drain_buffer(boolean(), #stream_state{}) -> {ok, #stream_state{}}.
 drain_buffer(true, State) ->
     {ok, State};
@@ -167,6 +199,9 @@ handle_send(State, Data, Fin) ->
         _ -> {error, stream_closed}
     end.
 
+-spec is_fin_chunk({binary(), boolean()}) -> boolean().
+is_fin_chunk({_Data, Fin}) -> Fin.
+
 -spec maybe_process_fin(#stream_state{}, boolean()) -> #stream_state{}.
 maybe_process_fin(State, false) ->
     State;
@@ -193,6 +228,10 @@ process_buffer(#stream_state{recv_buffer = Buffer} = State) ->
 process_fin(State) ->
     {ok, State#stream_state{recv_state = size_known}}.
 
+-spec recv_state_after(boolean()) -> recv | size_known.
+recv_state_after(true) -> size_known;
+recv_state_after(false) -> recv.
+
 -spec reinsert_or_drop(
     non_neg_integer(),
     non_neg_integer(),
@@ -206,6 +245,31 @@ reinsert_or_drop(0, _Off, _Data, false, State) ->
     process_buffer(State);
 reinsert_or_drop(_Size, Off, Data, Fin, #stream_state{recv_buffer = Buffer} = State) ->
     process_buffer(State#stream_state{recv_buffer = gb_trees:enter(Off, {Data, Fin}, Buffer)}).
+
+-doc """
+Drop the received data of a stream that the application stops reading.
+Every octet up to the highest offset received counts as delivered. A FIN
+in the reassembly buffer moves the stream to `size_known`.
+""".
+-spec stop_recv(#stream_state{}) -> #stream_state{}.
+stop_recv(#stream_state{recv_buffer = Buffer, recv_state = RecvState} = State) ->
+    BufferedFin = lists:any(fun is_fin_chunk/1, gb_trees:values(Buffer)),
+    State#stream_state{
+        recv_stopped = true,
+        recv_state = stopped_recv_state(RecvState, BufferedFin),
+        recv_offset = State#stream_state.recv_max_offset,
+        recv_buffer = gb_trees:empty(),
+        app_buffer = [],
+        app_buffer_size = 0
+    }.
+
+-spec stopped_recv_state(recv_state(), boolean()) -> recv_state().
+stopped_recv_state(recv, BufferedFin) -> recv_state_after(BufferedFin);
+stopped_recv_state(size_known, _BufferedFin) -> size_known;
+stopped_recv_state(data_recvd, _BufferedFin) -> data_recvd;
+stopped_recv_state(reset_recvd, _BufferedFin) -> reset_recvd;
+stopped_recv_state(data_read, _BufferedFin) -> data_read;
+stopped_recv_state(reset_read, _BufferedFin) -> reset_read.
 
 -spec trim_data(non_neg_integer(), binary(), non_neg_integer()) ->
     {non_neg_integer(), binary()}.

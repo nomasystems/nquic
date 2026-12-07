@@ -3,15 +3,19 @@
 -moduledoc """
 Connection and stream flow control per RFC 9000 Section 4.
 
-Enforces data limits at both connection and stream levels. Tracks the highest
-byte offset seen (`recv_max_offset`) separately from contiguous bytes delivered
-to the application (`recv_offset`). Generates MAX_DATA and MAX_STREAM_DATA
-frames when the available window drops below half the configured size.
+Enforces data limits at both connection and stream levels. The limits count
+the highest byte offset seen (`recv_max_offset`, `data_received`). The credit
+counts the octets consumed: read by the application, dropped after
+STOP_SENDING, or given back by RESET_STREAM (`recv_consumed`,
+`data_consumed`). When less than half a window is free past the consumed
+octets, the limit moves to the consumed octets plus one window, capped at
+`?VARINT_MAX`.
 """.
 
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
 -include("nquic_transport.hrl").
+-include("nquic_varint.hrl").
 -export([
     check_conn_send/2,
     check_stream_send/2,
@@ -19,6 +23,7 @@ frames when the available window drops below half the configured size.
     init_stream_limits/3,
     maybe_update_conn_window/2,
     maybe_update_stream_window/2,
+    on_data_consumed/2,
     on_stream_data_received/4,
     on_stream_data_sent/3,
     stream_recv_window/2
@@ -70,7 +75,8 @@ init_conn_limits(ConnState) ->
         local_max_data = Local#transport_params.initial_max_data,
         remote_max_data = RemoteMaxData,
         data_sent = 0,
-        data_received = 0
+        data_received = 0,
+        data_consumed = 0
     },
     NewSS = SS#conn_streams{
         peer_max_streams_bidi = PeerMaxBidi,
@@ -82,26 +88,41 @@ init_conn_limits(ConnState) ->
     },
     ConnState#conn_state{flow = NewFlow, streams_state = NewSS}.
 
--doc "Generate a MAX_DATA frame if the connection receive window is below half the target size.".
+-doc """
+Generate a MAX_DATA frame when less than half of `WindowSize` is free past
+the consumed octets of the connection.
+""".
 -spec maybe_update_conn_window(#conn_state{}, non_neg_integer()) ->
     {ok, #conn_state{}, nquic_frame:t()} | false.
 maybe_update_conn_window(ConnState, WindowSize) ->
     #conn_state{flow = Flow} = ConnState,
-    #conn_flow{local_max_data = MaxData, data_received = Received} = Flow,
-
-    Available = MaxData - Received,
-    Threshold = WindowSize div ?WINDOW_UPDATE_THRESHOLD_DIV,
-
-    if
-        Available < Threshold ->
-            NewMaxData = Received + WindowSize * 2,
-            NewFlow = Flow#conn_flow{local_max_data = NewMaxData},
-            NewConnState = ConnState#conn_state{flow = NewFlow},
-            Frame = #max_data{max_data = NewMaxData},
-            {ok, NewConnState, Frame};
-        true ->
+    #conn_flow{local_max_data = MaxData, data_consumed = Consumed} = Flow,
+    case next_limit(MaxData, Consumed, WindowSize) of
+        {ok, NewMaxData} ->
+            NewConnState = ConnState#conn_state{flow = Flow#conn_flow{local_max_data = NewMaxData}},
+            {ok, NewConnState, #max_data{max_data = NewMaxData}};
+        false ->
             false
     end.
+
+-doc "Count `Octets` more as consumed by the application on the connection.".
+-spec on_data_consumed(#conn_state{}, non_neg_integer()) -> #conn_state{}.
+on_data_consumed(#conn_state{flow = Flow} = ConnState, Octets) ->
+    ConnState#conn_state{
+        flow = Flow#conn_flow{data_consumed = Flow#conn_flow.data_consumed + Octets}
+    }.
+
+-spec next_limit(non_neg_integer(), non_neg_integer(), non_neg_integer()) ->
+    {ok, non_neg_integer()} | false.
+next_limit(Limit, Consumed, WindowSize) when
+    ?WINDOW_UPDATE_THRESHOLD_DIV * (Limit - Consumed) < WindowSize
+->
+    case min(Consumed + WindowSize, ?VARINT_MAX) of
+        NewLimit when NewLimit > Limit -> {ok, NewLimit};
+        _ -> false
+    end;
+next_limit(_Limit, _Consumed, _WindowSize) ->
+    false.
 
 %%%-----------------------------------------------------------------------------
 %% STREAM FLOW CONTROL
@@ -172,28 +193,26 @@ stream_recv_window(StreamID, #conn_state{local_params = Local, role = Role}) ->
         {uni, _} -> Local#transport_params.initial_max_stream_data_uni
     end.
 
--doc "Generate a MAX_STREAM_DATA frame if the stream receive window is below half the target size.".
+-doc """
+Generate a MAX_STREAM_DATA frame when less than half of `WindowSize` is free
+past the consumed octets of the stream. A stream whose final size is known,
+or that the application stopped, gets no more credit.
+""".
 -spec maybe_update_stream_window(#stream_state{}, non_neg_integer()) ->
     {ok, #stream_state{}, nquic_frame:t()} | false.
-maybe_update_stream_window(StreamState, WindowSize) ->
-    #stream_state{
-        recv_window = MaxData,
-        recv_max_offset = Received,
-        stream_id = ID
-    } = StreamState,
-
-    Available = MaxData - Received,
-    Threshold = WindowSize div ?WINDOW_UPDATE_THRESHOLD_DIV,
-
-    if
-        Available < Threshold ->
-            NewMaxData = Received + WindowSize * 2,
-            NewStreamState = StreamState#stream_state{recv_window = NewMaxData},
+maybe_update_stream_window(
+    #stream_state{recv_state = recv, recv_stopped = false} = Stream, WindowSize
+) ->
+    #stream_state{recv_window = MaxData, recv_consumed = Consumed, stream_id = ID} = Stream,
+    case next_limit(MaxData, Consumed, WindowSize) of
+        {ok, NewMaxData} ->
             Frame = #max_stream_data{stream_id = ID, max_stream_data = NewMaxData},
-            {ok, NewStreamState, Frame};
-        true ->
+            {ok, Stream#stream_state{recv_window = NewMaxData}, Frame};
+        false ->
             false
-    end.
+    end;
+maybe_update_stream_window(#stream_state{}, _WindowSize) ->
+    false.
 
 -doc "Update receive offsets after receiving data, returning an error if limits are exceeded.".
 -spec on_stream_data_received(#conn_state{}, #stream_state{}, non_neg_integer(), non_neg_integer()) ->

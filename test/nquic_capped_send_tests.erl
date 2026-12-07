@@ -8,6 +8,7 @@
 
 -define(SID, 0).
 -define(LARGE, (1 bsl 20)).
+-define(MANY_STREAMS, 64).
 
 stream_window_caps_queued_test() ->
     State = state(#{stream_window => 4096}),
@@ -110,6 +111,12 @@ flow_blocked_stream_writable_on_credit_test() ->
     ?assertEqual([{stream_writable, ?SID}], Events),
     ?assertNot(is_blocked(State2)).
 
+writable_events_follow_stream_order_test() ->
+    Ids = [4 * N || N <- lists:seq(0, ?MANY_STREAMS - 1)],
+    State = exhausted_conn_window(blocked_streams(Ids, state(#{conn_window => 4096}))),
+    {ok, Events, _} = max_data(2 * ?LARGE, State),
+    ?assertEqual([{stream_writable, Id} || Id <- Ids], Events).
+
 %%%-----------------------------------------------------------------------------
 %% HELPERS
 %%%-----------------------------------------------------------------------------
@@ -158,6 +165,14 @@ exhausted_conn_window(#conn_state{flow = Flow} = State) ->
 raise_stream_window(Limit, #conn_state{streams_state = SS} = State) ->
     Stream1 = (stream(State))#stream_state{send_max_data = Limit},
     State#conn_state{streams_state = SS#conn_streams{streams = #{?SID => Stream1}}}.
+
+blocked_streams(Ids, #conn_state{streams_state = SS} = State) ->
+    Base = stream(State),
+    Streams = maps:from_list([{Id, Base#stream_state{stream_id = Id}} || Id <- Ids]),
+    Blocked = maps:from_list([{Id, true} || Id <- Ids]),
+    State#conn_state{
+        streams_state = SS#conn_streams{streams = Streams, blocked_streams = Blocked}
+    }.
 
 max_data(Limit, State) ->
     Header = #short_header{dcid = <<>>, packet_number = 0},

@@ -4,8 +4,9 @@ Inbound STREAM frame processing and RESET_STREAM / STOP_SENDING handling.
 
 Pure functions over `#conn_state{}` covering peer-initiated stream
 ingest: STREAM frame processing with connection- and stream-level flow
-control and window-update emission (`handle_stream_frame/7`,
-`maybe_send_max_data/1`), DATA_BLOCKED / STREAM_DATA_BLOCKED responses
+control (`handle_stream_frame/7`), receive credit returned on read, reset
+and STOP_SENDING (`return_credit/4`, `stop_sending/3`),
+DATA_BLOCKED / STREAM_DATA_BLOCKED responses
 (`respond_to_data_blocked/2`, `respond_to_stream_data_blocked/3`), the
 sender-side blocked signal (`signal_blocked/4`), and RESET_STREAM /
 STOP_SENDING dispatch with final-size flow accounting
@@ -25,10 +26,11 @@ stream-limit window bookkeeping in `nquic_protocol_streams_lifecycle`.
     handle_reset_stream_new/2,
     handle_stop_sending/3,
     handle_stream_frame/7,
-    maybe_send_max_data/1,
     respond_to_data_blocked/2,
     respond_to_stream_data_blocked/3,
-    signal_blocked/4
+    return_credit/4,
+    signal_blocked/4,
+    stop_sending/3
 ]).
 
 -spec apply_reset_stream(
@@ -81,13 +83,11 @@ apply_reset_with_flow_check(false, NewReceived, StreamID, FinalSize, AppErrorCod
         app_buffer = [],
         app_buffer_size = 0
     },
-    #conn_state{streams_state = SS, flow = Flow} = State,
-    #conn_streams{streams = Streams} = SS,
-    State1 = State#conn_state{
-        streams_state = SS#conn_streams{streams = Streams#{StreamID => NewStream}},
-        flow = Flow#conn_flow{data_received = NewReceived}
-    },
-    {ok, [{stream_reset, StreamID, AppErrorCode}], State1}.
+    Flow = State#conn_state.flow,
+    State1 = State#conn_state{flow = Flow#conn_flow{data_received = NewReceived}},
+    Unread = FinalSize - Stream#stream_state.recv_consumed,
+    State2 = return_credit(StreamID, NewStream, Unread, State1),
+    {ok, [{stream_reset, StreamID, AppErrorCode}], State2}.
 
 -spec classify_data_received(
     {ok, nquic_protocol:state(), #stream_state{}} | {error, term()},
@@ -101,17 +101,38 @@ apply_reset_with_flow_check(false, NewReceived, StreamID, FinalSize, AppErrorCod
     | {error, term(), nquic_protocol:state()}.
 classify_data_received({error, flow_control_error}, _ID, _F, _New, _Streams, State) ->
     {error, {transport_error, flow_control_error}, State};
+classify_data_received(
+    {ok, State1, #stream_state{recv_stopped = true} = StreamState1},
+    StreamID,
+    Frame,
+    _IsNewStream,
+    _Streams0,
+    _State
+) ->
+    classify_discard(nquic_stream_statem:discard_recv(StreamState1, Frame), StreamID, State1);
 classify_data_received({ok, State1, StreamState1}, StreamID, Frame, IsNewStream, Streams0, _State) ->
     State2 = maybe_track_peer_stream_id(IsNewStream, StreamID, State1),
-    State3 = maybe_send_max_data(State2),
-    {StreamState2, State4} = maybe_send_max_stream_data(StreamState1, State3),
     classify_handle_recv(
-        nquic_stream_statem:handle_recv(StreamState2, Frame),
+        nquic_stream_statem:handle_recv(StreamState1, Frame),
         StreamID,
         IsNewStream,
         Streams0,
-        State4
+        State2
     ).
+
+-spec classify_discard(
+    {ok, #stream_state{}} | {error, nquic_error:any_reason()},
+    nquic:stream_id(),
+    nquic_protocol:state()
+) ->
+    {ok, [nquic_protocol:event()], nquic_protocol:state()}
+    | {error, term(), nquic_protocol:state()}.
+classify_discard({error, Reason}, _StreamID, State) ->
+    {error, {stream_error, Reason}, State};
+classify_discard({ok, Stream}, StreamID, State) ->
+    #stream_state{recv_max_offset = Received, recv_consumed = Consumed} = Stream,
+    State1 = return_credit(StreamID, Stream, Received - Consumed, State),
+    {ok, [], nquic_protocol_streams_lifecycle:maybe_cleanup_stream(StreamID, State1)}.
 
 -spec classify_get_or_create(
     {ok, #stream_state{}, map()} | {error, term()},
@@ -223,7 +244,8 @@ handle_reset_stream_new(FinalSize, State) ->
         true ->
             {error, {transport_error, flow_control_error}, State};
         false ->
-            {ok, [], State#conn_state{flow = Flow0#conn_flow{data_received = NewReceived}}}
+            State1 = State#conn_state{flow = Flow0#conn_flow{data_received = NewReceived}},
+            {ok, [], maybe_send_max_data(nquic_flow:on_data_consumed(State1, FinalSize))}
     end.
 
 -spec handle_stop_sending(nquic:stream_id(), non_neg_integer(), nquic_protocol:state()) ->
@@ -309,64 +331,56 @@ maybe_track_peer_stream_id(true, StreamID, State) ->
 maybe_track_peer_stream_id(false, _StreamID, State) ->
     State.
 
+-spec queue_if(boolean(), nquic_frame:t(), nquic_protocol:state()) -> nquic_protocol:state().
+queue_if(true, Frame, State) ->
+    {ok, State1} = nquic_protocol_send_queues:queue_app_frame(Frame, State),
+    State1;
+queue_if(false, _Frame, State) ->
+    State.
+
 -doc """
-Respond to a peer DATA_BLOCKED frame (RFC 9000 §4.1 / §19.12).
-Unconditionally advertises a connection limit strictly above where
-the peer reported it is blocked: `max(local_max_data, PeerLimit +
-initial_max_data)`. This guarantees forward progress whenever a sender
-signals it is stuck at the window edge; the receipt/reader ratchets
-are proactive and can decline, but a peer that has explicitly said it
-is blocked must always be granted headroom. Bounded and auto-tuning:
-`PeerLimit` only grows as the peer makes progress, so the grant tracks
-one window ahead of the peer's blocked offset rather than unbounded.
+Respond to a peer DATA_BLOCKED frame (RFC 9000 Section 19.12). When the
+connection limit is above `PeerLimit`, the MAX_DATA that carried it did not
+reach the peer, so the frame goes out again. No credit is granted here:
+only consumed octets move the limit.
 """.
 -spec respond_to_data_blocked(non_neg_integer(), nquic_protocol:state()) ->
     {ok, [nquic_protocol:event()], nquic_protocol:state()}.
 respond_to_data_blocked(PeerLimit, State) ->
-    Flow = State#conn_state.flow,
-    Window = State#conn_state.local_params#transport_params.initial_max_data,
-    Current = Flow#conn_flow.local_max_data,
-    Target = max(Current, PeerLimit + Window),
-    State1 =
-        case Target > Current of
-            true -> State#conn_state{flow = Flow#conn_flow{local_max_data = Target}};
-            false -> State
-        end,
-    {ok, State2} = nquic_protocol_send_queues:queue_app_frame(
-        #max_data{max_data = Target}, State1
-    ),
-    {ok, [], State2}.
+    Current = (State#conn_state.flow)#conn_flow.local_max_data,
+    {ok, [], queue_if(Current > PeerLimit, #max_data{max_data = Current}, State)}.
 
 -doc """
-Respond to a peer STREAM_DATA_BLOCKED frame (RFC 9000 §19.13).
-Per-stream analogue of `respond_to_data_blocked/2`: unconditionally
-advertise `max(recv_window, PeerLimit + Window)`, where `Window` is
-`nquic_flow:stream_recv_window/2` for the stream, so a peer blocked on a
-stream limit is always granted headroom.
-Unknown streams are ignored.
+Respond to a peer STREAM_DATA_BLOCKED frame (RFC 9000 Section 19.13), the
+stream analogue of `respond_to_data_blocked/2`. Unknown streams are
+ignored.
 """.
 -spec respond_to_stream_data_blocked(nquic:stream_id(), non_neg_integer(), nquic_protocol:state()) ->
     {ok, [nquic_protocol:event()], nquic_protocol:state()}.
 respond_to_stream_data_blocked(StreamID, PeerLimit, State) ->
-    SS0 = State#conn_state.streams_state,
-    case maps:find(StreamID, SS0#conn_streams.streams) of
-        {ok, Stream0} ->
-            Window = nquic_flow:stream_recv_window(StreamID, State),
-            Current = Stream0#stream_state.recv_window,
-            Target = max(Current, PeerLimit + Window),
-            Stream1 = Stream0#stream_state{recv_window = Target},
-            SS1 = SS0#conn_streams{
-                streams = maps:put(StreamID, Stream1, SS0#conn_streams.streams)
-            },
-            State1 = State#conn_state{streams_state = SS1},
-            {ok, State2} = nquic_protocol_send_queues:queue_app_frame(
-                #max_stream_data{stream_id = StreamID, max_stream_data = Target},
-                State1
-            ),
-            {ok, [], State2};
+    case maps:find(StreamID, (State#conn_state.streams_state)#conn_streams.streams) of
+        {ok, #stream_state{recv_window = Current}} ->
+            Frame = #max_stream_data{stream_id = StreamID, max_stream_data = Current},
+            {ok, [], queue_if(Current > PeerLimit, Frame, State)};
         error ->
             {ok, [], State}
     end.
+
+-doc """
+Count `Octets` more of stream `StreamID` as consumed and store `Stream`.
+Queues the MAX_STREAM_DATA and MAX_DATA frames that the freed credit
+allows. Every path that drops or delivers received data calls it.
+""".
+-spec return_credit(nquic:stream_id(), #stream_state{}, non_neg_integer(), nquic_protocol:state()) ->
+    nquic_protocol:state().
+return_credit(StreamID, Stream, Octets, State) ->
+    Stream1 = Stream#stream_state{recv_consumed = Stream#stream_state.recv_consumed + Octets},
+    {Stream2, State1} = maybe_send_max_stream_data(
+        Stream1, nquic_flow:on_data_consumed(State, Octets)
+    ),
+    SS = State1#conn_state.streams_state,
+    Streams = maps:put(StreamID, Stream2, SS#conn_streams.streams),
+    maybe_send_max_data(State1#conn_state{streams_state = SS#conn_streams{streams = Streams}}).
 
 -doc """
 Mark a stream flow-control-blocked and signal the peer (RFC 9000 §4.1).
@@ -408,6 +422,39 @@ signal_blocked(stream_flow_control_blocked, Limit, StreamID, State) ->
         _ ->
             State1
     end.
+
+-doc """
+Stop reading stream `StreamID` (RFC 9000 Section 3.5). Drops the buffered
+data of the stream and counts it, and every later octet of the stream, as
+consumed. Queues STOP_SENDING with `AppErrorCode` while the peer can still
+send data. A second call on the same stream changes nothing.
+""".
+-spec stop_sending(nquic:stream_id(), non_neg_integer(), nquic_protocol:state()) ->
+    {ok, nquic_protocol:state()} | {error, stream_not_found | stream_state_error}.
+stop_sending(StreamID, AppErrorCode, State) ->
+    #conn_state{role = Role, streams_state = #conn_streams{streams = Streams}} = State,
+    case maps:find(StreamID, Streams) of
+        error ->
+            {error, stream_not_found};
+        {ok, Stream} ->
+            case nquic_frame_handler:validate_stream_for_recv(StreamID, Role, Streams) of
+                ok -> {ok, stop_recv(StreamID, AppErrorCode, Stream, State)};
+                {error, stream_state_error} = Error -> Error
+            end
+    end.
+
+-spec stop_recv(nquic:stream_id(), non_neg_integer(), #stream_state{}, nquic_protocol:state()) ->
+    nquic_protocol:state().
+stop_recv(_StreamID, _AppErrorCode, #stream_state{recv_stopped = true}, State) ->
+    State;
+stop_recv(StreamID, AppErrorCode, Stream, State) ->
+    #stream_state{recv_state = RecvState, recv_max_offset = Received, recv_consumed = Consumed} =
+        Stream,
+    Frame = #stop_sending{stream_id = StreamID, app_error_code = AppErrorCode},
+    State1 = queue_if(RecvState =:= recv, Frame, State),
+    Stopped = nquic_stream_statem:stop_recv(Stream),
+    State2 = return_credit(StreamID, Stopped, Received - Consumed, State1),
+    nquic_protocol_streams_lifecycle:maybe_cleanup_stream(StreamID, State2).
 
 -spec stream_events(boolean(), nquic:stream_id(), client | server) -> [nquic_protocol:event()].
 stream_events(true, StreamID, Role) ->

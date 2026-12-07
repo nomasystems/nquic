@@ -522,33 +522,28 @@ scan_blocked_stream(
             end
     end.
 
+-doc """
+Turn every blocked stream that can send again into a
+`{stream_writable, StreamId}` event, in stream ID order, and clear its
+blocked mark.
+""".
 -spec scan_blocked_streams(nquic_protocol:state()) ->
     {[nquic_protocol:event()], nquic_protocol:state()}.
 scan_blocked_streams(
     #conn_state{streams_state = #conn_streams{blocked_streams = BS}} = State
 ) when map_size(BS) =:= 0 ->
     {[], State};
-scan_blocked_streams(
-    #conn_state{streams_state = #conn_streams{blocked_streams = BS, streams = Streams}} = State
-) ->
-    maps:fold(
-        fun(StreamID, BlockedOn, {Events, StateAcc}) ->
-            case maps:find(StreamID, Streams) of
-                {ok, Stream} ->
-                    case is_unblocked(BlockedOn, Stream, StateAcc) of
-                        true ->
-                            StateAcc1 = clear_blocked(StreamID, StateAcc),
-                            {[{stream_writable, StreamID} | Events], StateAcc1};
-                        false ->
-                            {Events, StateAcc}
-                    end;
-                error ->
-                    {Events, clear_blocked(StreamID, StateAcc)}
-            end
-        end,
-        {[], State},
-        BS
-    ).
+scan_blocked_streams(#conn_state{streams_state = #conn_streams{blocked_streams = BS}} = State) ->
+    scan_blocked_ids(lists:sort(maps:keys(BS)), [], State).
+
+-spec scan_blocked_ids(
+    [nquic:stream_id()], [nquic_protocol:event()], nquic_protocol:state()
+) -> {[nquic_protocol:event()], nquic_protocol:state()}.
+scan_blocked_ids([], Acc, State) ->
+    {lists:reverse(Acc), State};
+scan_blocked_ids([StreamID | Rest], Acc, State) ->
+    {Events, State1} = scan_blocked_stream(StreamID, State),
+    scan_blocked_ids(Rest, lists:reverse(Events, Acc), State1).
 
 -spec stream_frame_overhead(nquic:stream_id(), non_neg_integer()) -> pos_integer().
 stream_frame_overhead(StreamID, Offset) ->

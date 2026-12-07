@@ -47,18 +47,16 @@ recv_data_test() ->
 
 window_update_test() ->
     Window = 1000,
-    _Threshold = 500,
-
     ConnState = #conn_state{
-        flow = #conn_flow{local_max_data = 1000, data_received = 400}
+        flow = #conn_flow{local_max_data = 1000, data_received = 1000, data_consumed = 400}
     },
     ?assertEqual(false, nquic_flow:maybe_update_conn_window(ConnState, Window)),
 
     Flow0 = ConnState#conn_state.flow,
-    ConnState2 = ConnState#conn_state{flow = Flow0#conn_flow{data_received = 600}},
+    ConnState2 = ConnState#conn_state{flow = Flow0#conn_flow{data_consumed = 600}},
     {ok, NewConn, Frame} = nquic_flow:maybe_update_conn_window(ConnState2, Window),
-    ?assertEqual(2600, (NewConn#conn_state.flow)#conn_flow.local_max_data),
-    ?assertMatch(#max_data{max_data = 2600}, Frame).
+    ?assertEqual(1600, (NewConn#conn_state.flow)#conn_flow.local_max_data),
+    ?assertMatch(#max_data{max_data = 1600}, Frame).
 
 -define(WINDOW_BIDI_LOCAL, 8192).
 -define(WINDOW_BIDI_REMOTE, 4096).
@@ -71,34 +69,36 @@ stream_window_cases() ->
         {peer_uni, 2, ?WINDOW_UNI}
     ].
 
-refresh_on_data_uses_stream_type_window_test_() ->
+refresh_on_read_uses_stream_type_window_test_() ->
     [
-        {atom_to_list(Name), ?_test(assert_refresh_on_data(StreamID, Window))}
+        {atom_to_list(Name), ?_test(assert_refresh_on_read(StreamID, Window))}
      || {Name, StreamID, Window} <- stream_window_cases()
     ].
 
-refresh_on_stream_data_blocked_uses_stream_type_window_test_() ->
+stream_data_blocked_resends_stream_type_window_test_() ->
     [
-        {atom_to_list(Name), ?_test(assert_refresh_on_blocked(StreamID, Window))}
+        {atom_to_list(Name), ?_test(assert_resend_on_blocked(StreamID, Window))}
      || {Name, StreamID, Window} <- stream_window_cases()
     ].
 
-assert_refresh_on_data(StreamID, Window) ->
+assert_refresh_on_read(StreamID, Window) ->
     Len = Window div 2 + 1,
     Frame = #stream{
         stream_id = StreamID, offset = 0, length = Len, data = binary:copy(<<"a">>, Len)
     },
     {ok, _, State} = nquic_protocol_recv:handle_frame(Frame, header(), window_state(StreamID)),
+    ?assertEqual([], max_stream_data_frames(State)),
+    {ok, _, false, State1} = nquic_protocol:read_stream(StreamID, State),
     ?assertEqual(
-        [#max_stream_data{stream_id = StreamID, max_stream_data = Len + 2 * Window}],
-        max_stream_data_frames(State)
+        [#max_stream_data{stream_id = StreamID, max_stream_data = Len + Window}],
+        max_stream_data_frames(State1)
     ).
 
-assert_refresh_on_blocked(StreamID, Window) ->
-    Frame = #stream_data_blocked{stream_id = StreamID, limit = Window},
+assert_resend_on_blocked(StreamID, Window) ->
+    Frame = #stream_data_blocked{stream_id = StreamID, limit = Window - 1},
     {ok, _, State} = nquic_protocol_recv:handle_frame(Frame, header(), window_state(StreamID)),
     ?assertEqual(
-        [#max_stream_data{stream_id = StreamID, max_stream_data = 2 * Window}],
+        [#max_stream_data{stream_id = StreamID, max_stream_data = Window}],
         max_stream_data_frames(State)
     ).
 

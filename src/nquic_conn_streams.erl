@@ -86,13 +86,11 @@ maybe_notify_recv_waiter(StreamID, Data) ->
                     NewStream = Stream#stream_state{
                         app_buffer = [], app_buffer_size = 0, recv_state = NewRecvState
                     },
-                    NewStreams = Streams#{StreamID => NewStream},
                     gen_statem:reply(From, {ok, iolist_to_binary(AppBuf), Fin}),
-                    NewSS = SS#conn_streams{
-                        streams = NewStreams,
-                        recv_waiters = maps:remove(StreamID, Waiters)
-                    },
-                    Data#conn_state{streams_state = NewSS};
+                    NewSS = SS#conn_streams{recv_waiters = maps:remove(StreamID, Waiters)},
+                    nquic_protocol_streams:return_credit(
+                        StreamID, NewStream, BufSize, Data#conn_state{streams_state = NewSS}
+                    );
                 {ok, #stream_state{recv_state = size_known} = FinStream0} ->
                     FinStream = FinStream0#stream_state{recv_state = data_read},
                     gen_statem:reply(From, {ok, <<>>, fin}),
@@ -154,9 +152,8 @@ recv_stream(From, StreamID, Data) ->
             NewStream = Stream#stream_state{
                 app_buffer = [], app_buffer_size = 0, recv_state = NewRecvState
             },
-            NewStreams = Streams#{StreamID => NewStream},
-            NewSS = SS#conn_streams{streams = NewStreams},
-            {reply, {ok, iolist_to_binary(AppBuf), Fin}, Data#conn_state{streams_state = NewSS}};
+            Data1 = nquic_protocol_streams:return_credit(StreamID, NewStream, BufSize, Data),
+            {reply, {ok, iolist_to_binary(AppBuf), Fin}, Data1};
         {ok, #stream_state{recv_state = size_known} = Stream0} ->
             Stream = Stream0#stream_state{recv_state = data_read},
             NewStreams = Streams#{StreamID => Stream},

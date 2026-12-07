@@ -31,7 +31,8 @@ The caller is responsible for:
     reset_stream/3,
     send_datagram/2,
     send_stream/4,
-    send_stream_capped/4
+    send_stream_capped/4,
+    stop_sending/3
 ]).
 -export([flush/1]).
 -export([close/3, close_app/3]).
@@ -840,6 +841,8 @@ queue_close_frame(Frame, #conn_state{crypto = Crypto} = State) ->
 Read and consume buffered data from a stream.
 Returns the accumulated data and whether FIN has been received. Clears
 the stream's application buffer so subsequent calls return new data only.
+The octets read return their flow control credit, and the state can hold
+a queued MAX_STREAM_DATA or MAX_DATA frame for the next flush.
 """.
 -spec read_stream(nquic:stream_id(), state()) ->
     {ok, binary(), boolean(), state()} | {error, term()}.
@@ -853,7 +856,6 @@ read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
             Size > 0
         ->
             IsFin = RecvState =:= size_known orelse RecvState =:= data_recvd,
-            Data = buffer_to_binary(Buf),
             NewRecvState =
                 case IsFin of
                     true -> data_read;
@@ -862,19 +864,13 @@ read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
             NewStream = Stream#stream_state{
                 app_buffer = [], app_buffer_size = 0, recv_state = NewRecvState
             },
-            SS1 = SS#conn_streams{streams = Streams#{StreamID => NewStream}},
-            State1 = State#conn_state{streams_state = SS1},
+            State1 = nquic_protocol_streams:return_credit(StreamID, NewStream, Size, State),
             State2 =
                 case IsFin of
-                    true ->
-                        nquic_protocol_streams_lifecycle:maybe_cleanup_stream(
-                            StreamID, NewStream, State1
-                        );
-                    false ->
-                        State1
+                    true -> nquic_protocol_streams_lifecycle:maybe_cleanup_stream(StreamID, State1);
+                    false -> State1
                 end,
-            State3 = nquic_protocol_streams:maybe_send_max_data(State2),
-            {ok, Data, IsFin, State3};
+            {ok, buffer_to_binary(Buf), IsFin, State2};
         {ok, #stream_state{recv_state = RecvState} = Stream0} when
             RecvState =:= size_known; RecvState =:= data_recvd
         ->
@@ -890,6 +886,15 @@ read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
         error ->
             {error, stream_not_found}
     end.
+
+-doc """
+Stop reading a stream and ask the peer to stop sending on it (RFC 9000
+Section 3.5). See `nquic_protocol_streams:stop_sending/3`.
+""".
+-spec stop_sending(nquic:stream_id(), non_neg_integer(), state()) ->
+    {ok, state()} | {error, stream_not_found | stream_state_error}.
+stop_sending(StreamID, AppErrorCode, State) ->
+    nquic_protocol_streams:stop_sending(StreamID, AppErrorCode, State).
 
 -doc "Reset a stream with an application error code.".
 -spec reset_stream(nquic:stream_id(), non_neg_integer(), state()) ->
