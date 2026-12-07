@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Receive credit follows consumption. MAX_STREAM_DATA and MAX_DATA move the limit to the octets consumed plus one window, when less than half of a window is free. An octet is consumed when `nquic_lib:recv/2` returns it, when `stop_sending/3` drops it, or when the peer resets its stream. The receive buffer of a stream holds at most its window, and the buffers of a connection hold at most `initial_max_data`. Data that arrives does not move a limit. The owner must read every accepted stream to its end or stop it, or the peer stops sending when the windows are full. The limit is one window past the octets consumed. Before, it was up to two windows past the octets received, so a connection with many concurrent streams has less data in flight at the same window values. To keep the old headroom, double `initial_max_data` and the stream windows
+- Receive credit follows consumption. MAX_STREAM_DATA and MAX_DATA move the limit to the octets consumed plus one window, when less than half of a window is free. An octet is consumed when `nquic_lib:recv/2` returns it, when `stop_sending/3` drops it, or when the peer resets its stream. The receive buffer of a stream holds at most its window, and the buffers of a connection hold at most `initial_max_data`. Data that arrives does not move a limit. The owner must read every accepted stream to its end or stop it, or the peer stops sending when the windows are full
 - `nquic_lib:recv/2` sends the MAX_STREAM_DATA or MAX_DATA frame that a read frees
 - DATA_BLOCKED and STREAM_DATA_BLOCKED from the peer send the current limit again when it is above the limit of the peer, and grant no more credit
 
