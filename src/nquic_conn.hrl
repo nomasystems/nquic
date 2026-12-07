@@ -7,7 +7,7 @@
     stream_id :: nquic:stream_id(),
     type :: bidi | uni,
 
-    send_state = ready :: ready | send | data_sent | data_recvd | reset_sent | reset_recvd,
+    send_state = ready :: nquic_stream_statem:send_state(),
     send_offset = 0 :: non_neg_integer(),
     send_max_data = 0 :: non_neg_integer(),
     last_stream_data_blocked = 0 :: non_neg_integer(),
@@ -15,7 +15,7 @@
     pending_send_size = 0 :: non_neg_integer(),
     pending_send_fin = false :: boolean(),
 
-    recv_state = recv :: recv | size_known | data_recvd | reset_recvd | data_read | reset_read,
+    recv_state = recv :: nquic_stream_statem:recv_state(),
     recv_offset = 0 :: non_neg_integer(),
     recv_max_offset = 0 :: non_neg_integer(),
     recv_window = 0 :: non_neg_integer(),

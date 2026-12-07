@@ -12,6 +12,14 @@ and the send state transitions (ready -> send -> data_sent).
 -include("nquic_frame.hrl").
 -export([discard_recv/2, handle_recv/2, handle_send/3, new/2, stop_recv/1]).
 
+-export_type([recv_state/0, send_state/0]).
+
+-doc "Receive side states of a stream (RFC 9000 Section 3.2).".
+-type recv_state() :: recv | size_known | data_recvd | reset_recvd | data_read | reset_read.
+
+-doc "Send side states of a stream (RFC 9000 Section 3.1).".
+-type send_state() :: ready | send | data_sent | data_recvd | reset_sent | reset_recvd.
+
 -spec add_to_buffer(
     gb_trees:tree(non_neg_integer(), {binary(), boolean()}),
     non_neg_integer(),
@@ -255,9 +263,7 @@ stop_recv(#stream_state{recv_buffer = Buffer, recv_state = RecvState} = State) -
         app_buffer_size = 0
     }.
 
--spec stopped_recv_state(
-    recv | size_known | data_recvd | reset_recvd | data_read | reset_read, boolean()
-) -> recv | size_known | data_recvd | reset_recvd | data_read | reset_read.
+-spec stopped_recv_state(recv_state(), boolean()) -> recv_state().
 stopped_recv_state(recv, BufferedFin) -> recv_state_after(BufferedFin);
 stopped_recv_state(size_known, _BufferedFin) -> size_known;
 stopped_recv_state(data_recvd, _BufferedFin) -> data_recvd;
