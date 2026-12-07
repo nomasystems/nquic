@@ -1098,7 +1098,6 @@ socket_connected(#conn_state{socket_connected = Connected}) -> Connected.
     nquic:stream_id(), #stream_state{}, #{nquic:stream_id() => #stream_state{}}, state()
 ) -> state().
 store_stream(_StreamID, _StreamState, _Streams0, #conn_state{remote_params = undefined} = State) ->
-    %% A stored send limit of 0 stops ensure_stream_limits/2 from setting the peer limit later.
     State;
 store_stream(StreamID, StreamState, Streams0, #conn_state{streams_state = SS} = State) ->
     State#conn_state{streams_state = SS#conn_streams{streams = Streams0#{StreamID => StreamState}}}.
