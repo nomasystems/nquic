@@ -386,10 +386,10 @@ flow_on_stream_data_sent_test() ->
     ?assertEqual(100, (ConnState1#conn_state.flow)#conn_flow.data_sent).
 
 flow_stream_window_update_test() ->
-    StreamState = #stream_state{stream_id = 4, recv_window = 1000, recv_max_offset = 900},
+    StreamState = #stream_state{stream_id = 4, recv_window = 1000, recv_consumed = 900},
     {ok, NewState, Frame} = nquic_flow:maybe_update_stream_window(StreamState, 1000),
-    ?assertEqual(2900, NewState#stream_state.recv_window),
-    ?assertMatch(#max_stream_data{stream_id = 4, max_stream_data = 2900}, Frame).
+    ?assertEqual(1900, NewState#stream_state.recv_window),
+    ?assertMatch(#max_stream_data{stream_id = 4, max_stream_data = 1900}, Frame).
 
 flow_stream_window_no_update_test() ->
     StreamState = #stream_state{stream_id = 4, recv_window = 1000, recv_max_offset = 100},
@@ -2478,7 +2478,7 @@ protocol_read_stream_fin_no_data_test() ->
     ?assertEqual(<<>>, Data),
     ?assert(IsFin).
 
-data_blocked_triggers_max_data_test() ->
+data_blocked_unread_grants_nothing_test() ->
     Window = 16777216,
     S0 = minimal_protocol_state(),
     Flow0 = S0#conn_state.flow,
@@ -2489,42 +2489,33 @@ data_blocked_triggers_max_data_test() ->
     {ok, [], S2} = nquic_protocol_recv:handle_frame(
         #data_blocked{limit = Window}, Header, S1
     ),
-    Expected = Window + Window,
-    ?assertEqual(
-        [#max_data{max_data = Expected}],
-        (S2#conn_state.flow)#conn_flow.pending_app_frames
-    ),
-    ?assertEqual(Expected, (S2#conn_state.flow)#conn_flow.local_max_data).
+    ?assertEqual([], (S2#conn_state.flow)#conn_flow.pending_app_frames),
+    ?assertEqual(Window, (S2#conn_state.flow)#conn_flow.local_max_data).
 
-data_blocked_below_current_still_grants_test() ->
+data_blocked_below_current_resends_current_test() ->
     Window = 16777216,
     S0 = minimal_protocol_state(),
     Header = #short_header{dcid = <<>>},
     {ok, [], S1} = nquic_protocol_recv:handle_frame(
         #data_blocked{limit = 1000}, Header, S0
     ),
-    Expected = 1000 + Window,
     ?assertEqual(
-        [#max_data{max_data = Expected}],
+        [#max_data{max_data = Window}],
         (S1#conn_state.flow)#conn_flow.pending_app_frames
     ),
-    ?assertEqual(Expected, (S1#conn_state.flow)#conn_flow.local_max_data).
+    ?assertEqual(Window, (S1#conn_state.flow)#conn_flow.local_max_data).
 
-data_blocked_always_grants_window_above_peer_test() ->
+data_blocked_above_current_grants_nothing_test() ->
     Window = 16777216,
     S0 = minimal_protocol_state(),
     Header = #short_header{dcid = <<>>},
     {ok, [], S1} = nquic_protocol_recv:handle_frame(
-        #data_blocked{limit = Window}, Header, S0
+        #data_blocked{limit = Window + 5000}, Header, S0
     ),
-    Expected = Window + Window,
-    ?assertEqual(
-        [#max_data{max_data = Expected}],
-        (S1#conn_state.flow)#conn_flow.pending_app_frames
-    ),
-    ?assert(Expected > Window).
+    ?assertEqual([], (S1#conn_state.flow)#conn_flow.pending_app_frames),
+    ?assertEqual(Window, (S1#conn_state.flow)#conn_flow.local_max_data).
 
-stream_data_blocked_triggers_max_stream_data_test() ->
+stream_data_blocked_below_window_resends_window_test() ->
     Window = 1048576,
     S0 = minimal_protocol_state(),
     Stream = (nquic_stream_statem:new(0, bidi))#stream_state{
@@ -2534,15 +2525,14 @@ stream_data_blocked_triggers_max_stream_data_test() ->
     S1 = S0#conn_state{streams_state = SS0#conn_streams{streams = #{0 => Stream}}},
     Header = #short_header{dcid = <<>>},
     {ok, [], S2} = nquic_protocol_recv:handle_frame(
-        #stream_data_blocked{stream_id = 0, limit = Window}, Header, S1
+        #stream_data_blocked{stream_id = 0, limit = Window - 1}, Header, S1
     ),
-    Expected = Window + Window,
     ?assertEqual(
-        [#max_stream_data{stream_id = 0, max_stream_data = Expected}],
+        [#max_stream_data{stream_id = 0, max_stream_data = Window}],
         (S2#conn_state.flow)#conn_flow.pending_app_frames
     ),
     #{0 := S2Stream} = (S2#conn_state.streams_state)#conn_streams.streams,
-    ?assertEqual(Expected, S2Stream#stream_state.recv_window).
+    ?assertEqual(Window, S2Stream#stream_state.recv_window).
 
 stream_data_blocked_unknown_stream_noop_test() ->
     S0 = minimal_protocol_state(),
@@ -2553,10 +2543,13 @@ stream_data_blocked_unknown_stream_noop_test() ->
     ?assertEqual([], (S1#conn_state.flow)#conn_flow.pending_app_frames).
 
 read_stream_reader_driven_max_data_test() ->
+    Window = 16777216,
     S0 = minimal_protocol_state(),
     Flow0 = S0#conn_state.flow,
     S1 = S0#conn_state{
-        flow = Flow0#conn_flow{local_max_data = 16777216, data_received = 16777216}
+        flow = Flow0#conn_flow{
+            local_max_data = Window, data_received = Window, data_consumed = Window div 2
+        }
     },
     Stream = (nquic_stream_statem:new(0, bidi))#stream_state{
         app_buffer = [<<"hi">>], app_buffer_size = 2, recv_state = recv
@@ -2565,8 +2558,8 @@ read_stream_reader_driven_max_data_test() ->
     S2 = S1#conn_state{streams_state = SS0#conn_streams{streams = #{0 => Stream}}},
     {ok, <<"hi">>, false, S3} = nquic_protocol:read_stream(0, S2),
     ?assertEqual(
-        [#max_data{max_data = 50331648}],
-        (S3#conn_state.flow)#conn_flow.pending_app_frames
+        [#max_data{max_data = Window div 2 + 2 + Window}],
+        [F || #max_data{} = F <- (S3#conn_state.flow)#conn_flow.pending_app_frames]
     ).
 
 send_blocked_conn_emits_data_blocked_test() ->

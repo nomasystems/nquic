@@ -19,6 +19,8 @@
     recv_offset = 0 :: non_neg_integer(),
     recv_max_offset = 0 :: non_neg_integer(),
     recv_window = 0 :: non_neg_integer(),
+    recv_consumed = 0 :: non_neg_integer(),
+    recv_stopped = false :: boolean(),
 
     recv_buffer = gb_trees:empty() ::
         gb_trees:tree(non_neg_integer(), {binary(), boolean()}),
@@ -89,6 +91,7 @@
     remote_max_data = 0 :: non_neg_integer(),
     data_sent = 0 :: non_neg_integer(),
     data_received = 0 :: non_neg_integer(),
+    data_consumed = 0 :: non_neg_integer(),
     last_data_blocked = 0 :: non_neg_integer(),
     pending_initial_frames = [] :: [nquic_frame:t()],
     pending_handshake_frames = [] :: [nquic_frame:t()],

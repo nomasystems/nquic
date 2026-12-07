@@ -9,12 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nquic_lib:stop_sending/3`: stop reading a stream. The call sends STOP_SENDING (RFC 9000 §3.5), drops the buffered data, and gives the credit of that data and of every later octet of the stream back to the peer. A lost STOP_SENDING goes out again until the final size of the stream is known
 - `nquic_lib:send_capped/4` and `nquic_lib:send_capped_noflush/4`: queue the part of a piece that the flow control windows and the send buffer allow, and return the count of octets queued. FIN goes out with the last octet. A `{stream_writable, StreamId}` event follows a partial send. A window limit sends DATA_BLOCKED or STREAM_DATA_BLOCKED one time for each limit (RFC 9000 §4.1)
 - `initial_max_data`, `initial_max_stream_data_bidi_local`, `initial_max_stream_data_bidi_remote` and `initial_max_stream_data_uni` keys in the `transport` submap of `nquic:listen/2` and `nquic:connect/3`: the receive windows that the endpoint advertises (RFC 9000 §18.2). A bad value is `{error, {opts, {invalid_option, Key}}}`
+
+### Changed
+
+- Receive credit follows consumption. MAX_STREAM_DATA and MAX_DATA move the limit to the octets consumed plus one window, when less than half of a window is free. An octet is consumed when `nquic_lib:recv/2` returns it, when `stop_sending/3` drops it, or when the peer resets its stream. The receive buffer of a stream holds at most its window, and the buffers of a connection hold at most `initial_max_data`. Data that arrives does not move a limit. The owner must read every accepted stream to its end or stop it, or the peer stops sending when the windows are full. The limit is one window past the octets consumed. Before, it was up to two windows past the octets received, so a connection with many concurrent streams has less data in flight at the same window values. To keep the old headroom, double `initial_max_data` and the stream windows
+- `nquic_lib:recv/2` sends the MAX_STREAM_DATA or MAX_DATA frame that a read frees
+- DATA_BLOCKED and STREAM_DATA_BLOCKED from the peer send the current limit again when it is above the limit of the peer, and grant no more credit
 
 ### Fixed
 
 - The MAX_STREAM_DATA that refreshes a stream window, and the answer to STREAM_DATA_BLOCKED, use the window of the stream type. They used `initial_max_stream_data_bidi_local` for every stream
+- A DATA_BLOCKED or STREAM_DATA_BLOCKED near 2^62 no longer crashes the owner with a limit that does not fit in a varint. Every limit is capped at 2^62-1
 
 ## [1.2.0] - 2026-10-27
 

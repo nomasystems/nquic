@@ -81,6 +81,7 @@ have no listener, and never receive it.
 
     shutdown/1,
     shutdown/3,
+    stop_sending/3,
     takeover/1,
     timeout/2,
     upgrade_to_connected/1
@@ -128,13 +129,21 @@ buffer_events([Event | Rest], Ctx, OtherAcc) ->
 Read available data from a stream buffer.
 Does not block. Returns `{ok, Data, IsFin, Ctx}` where `IsFin` marks
 end of stream.
+
+The octets read give their flow control credit back to the peer. When
+the read frees half a window, `recv/2` sends the MAX_STREAM_DATA or
+MAX_DATA frame at once. The peer gets no credit for data that the owner
+does not read, so the owner reads every accepted stream to its end, or
+stops it with `stop_sending/3`.
 """.
 -spec recv(nquic:ctx(), nquic:stream_id()) ->
     {ok, binary(), boolean(), nquic:ctx()} | {error, term()}.
 recv(Ctx, StreamId) ->
-    case nquic_protocol:read_stream(StreamId, nquic_ctx:state(Ctx)) of
+    State0 = nquic_ctx:state(Ctx),
+    case nquic_protocol:read_stream(StreamId, State0) of
         {ok, Data, IsFin, State1} ->
-            {ok, Data, IsFin, nquic_ctx:set_state(Ctx, State1)};
+            {ok, Ctx1} = flush_credit(State0, State1, nquic_ctx:set_state(Ctx, State1)),
+            {ok, Data, IsFin, Ctx1};
         {error, _} = Err ->
             Err
     end.
@@ -292,6 +301,25 @@ open_stream(Ctx, Opts) ->
     {ok, nquic:ctx()} | {error, term()}.
 reset_stream(Ctx, StreamId, ErrorCode) ->
     case nquic_protocol:reset_stream(StreamId, ErrorCode, nquic_ctx:state(Ctx)) of
+        {ok, State1} ->
+            flush_ctx(nquic_ctx:set_state(Ctx, State1));
+        {error, _} = Err ->
+            Err
+    end.
+
+-doc """
+Stop reading a stream and ask the peer to stop sending on it with
+`AppErrorCode` (RFC 9000 Section 3.5). The buffered data of the stream
+is dropped, and its flow control credit, and the credit of every later
+octet of the stream, goes back to the peer. Use it for a stream whose
+data the owner does not want, so that the stream does not hold
+connection credit. Returns `{error, stream_state_error}` for a stream
+that this endpoint only sends on.
+""".
+-spec stop_sending(nquic:ctx(), nquic:stream_id(), non_neg_integer()) ->
+    {ok, nquic:ctx()} | {error, stream_not_found | stream_state_error}.
+stop_sending(Ctx, StreamId, AppErrorCode) ->
+    case nquic_protocol:stop_sending(StreamId, AppErrorCode, nquic_ctx:state(Ctx)) of
         {ok, State1} ->
             flush_ctx(nquic_ctx:set_state(Ctx, State1));
         {error, _} = Err ->
@@ -897,6 +925,17 @@ path_stats(Ctx) ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL
 %%%-----------------------------------------------------------------------------
+-spec flush_credit(nquic_protocol:state(), nquic_protocol:state(), nquic:ctx()) ->
+    {ok, nquic:ctx()}.
+flush_credit(
+    #conn_state{flow = #conn_flow{pending_app_frames = Frames}},
+    #conn_state{flow = #conn_flow{pending_app_frames = Frames}},
+    Ctx
+) ->
+    {ok, Ctx};
+flush_credit(_State0, _State1, Ctx) ->
+    flush_ctx(Ctx).
+
 -spec flush_ctx(nquic:ctx()) -> {ok, nquic:ctx()}.
 flush_ctx(Ctx) ->
     State = nquic_ctx:state(Ctx),

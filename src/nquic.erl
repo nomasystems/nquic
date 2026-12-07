@@ -164,9 +164,24 @@ The `transport` submap of `listen/2` and `connect/3` sets the windows
 that the endpoint advertises to its peer: `initial_max_data` for the
 connection, and `initial_max_stream_data_bidi_local`,
 `initial_max_stream_data_bidi_remote` and `initial_max_stream_data_uni`
-for each stream type. See `t:transport_opts/0`. When less than half of
-the window of a stream type is free on a stream, the receiver moves the
-limit of that stream to two windows past the highest offset received.
+for each stream type. See `t:transport_opts/0`.
+
+The receiver gives credit back only for the octets that the owner
+consumes. An octet is consumed when `nquic_lib:recv/2` returns it,
+when `nquic_lib:stop_sending/3` drops it, or when the peer resets its
+stream. When less than half of a window is free past the consumed
+octets, the limit moves to the consumed octets plus one window, and
+`nquic_lib:recv/2` sends the MAX_STREAM_DATA or MAX_DATA frame at once.
+The octets that the owner did not read stay in the buffer, so the
+buffer of a stream holds at most its window, and the buffers of a
+connection hold at most `initial_max_data`. A DATA_BLOCKED or
+STREAM_DATA_BLOCKED from the peer sends the current limit again and
+grants no more credit.
+
+The owner reads every stream that it accepts to its end, or stops it
+with `nquic_lib:stop_sending/3`. A stream that the owner leaves unread
+holds its share of the connection window, and the peer stops sending
+when the connection window is full.
 
 ## Datagrams
 

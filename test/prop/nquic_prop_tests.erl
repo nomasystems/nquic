@@ -8,7 +8,9 @@
 -include_lib("nquic/src/nquic_conn.hrl").
 -include_lib("nquic/src/nquic_frame.hrl").
 -include_lib("nquic/src/nquic_loss.hrl").
+-include_lib("nquic/src/nquic_packet.hrl").
 -include_lib("nquic/src/nquic_transport.hrl").
+-include_lib("nquic/src/nquic_varint.hrl").
 
 -compile(nowarn_unused_import).
 
@@ -89,6 +91,9 @@ no_loss_above_largest_acked_prop_test_() ->
 
 capped_send_delivery_prop_test_() ->
     {timeout, 60, ?_assert(triq:check(triq:numtests(300, prop_capped_send_delivery())))}.
+
+recv_credit_bounded_prop_test_() ->
+    {timeout, 60, ?_assert(triq:check(triq:numtests(500, prop_recv_credit_bounded())))}.
 
 
 varint() ->
@@ -943,3 +948,157 @@ capped_wire_ok(Input, Wire) ->
             _ -> (lists:last(Sorted))#stream.offset
         end,
     Contiguous andalso Data =:= Input andalso Fins =:= [LastOff].
+
+prop_recv_credit_bounded() ->
+    ?FORALL(
+        {ConnWindow, StreamWindow, Ops},
+        {credit_window(20000), credit_window(8000), list(credit_op())},
+        begin
+            Model = #{consumed => 0, streams => #{}},
+            credit_run(Ops, credit_state(ConnWindow, StreamWindow), Model, ConnWindow, StreamWindow)
+        end
+    ).
+
+credit_window(Max) ->
+    oneof([int(1, 4), int(1, Max)]).
+
+credit_op() ->
+    oneof([
+        {arrive, int(0, 2), int(0, 9000)},
+        {arrive, int(0, 2), int(0, 9000)},
+        {read, int(0, 2)},
+        {reset, int(0, 2)},
+        {stop, int(0, 2)}
+    ]).
+
+credit_state(ConnWindow, StreamWindow) ->
+    Local = #transport_params{
+        initial_max_data = ConnWindow,
+        initial_max_stream_data_bidi_local = StreamWindow,
+        initial_max_stream_data_bidi_remote = StreamWindow,
+        initial_max_stream_data_uni = StreamWindow,
+        initial_max_streams_bidi = 100,
+        initial_max_streams_uni = 100
+    },
+    nquic_flow:init_conn_limits(#conn_state{
+        role = server,
+        dcid = <<1, 2, 3, 4>>,
+        local_params = Local,
+        remote_params = #transport_params{},
+        loss_state = nquic_loss:init(),
+        streams_state = #conn_streams{next_bidi_stream = 1, next_uni_stream = 3}
+    }).
+
+credit_run([], _State, _Model, _ConnWindow, _StreamWindow) ->
+    true;
+credit_run([Op | Rest], State, Model, ConnWindow, StreamWindow) ->
+    {State1, Model1} = credit_apply(Op, State, Model),
+    case credit_ok(State, State1, Model1, ConnWindow, StreamWindow) of
+        true -> credit_run(Rest, State1, Model1, ConnWindow, StreamWindow);
+        false -> false
+    end.
+
+credit_apply({arrive, Idx, Want}, State, Model) ->
+    SId = Idx * 4,
+    case credit_stream_model(Idx, Model) of
+        #{phase := closed} ->
+            {State, Model};
+        #{offset := Off, consumed := SC, phase := Phase} = SM ->
+            Len = min(Want, credit_allowed(SId, State)),
+            Frame = #stream{
+                stream_id = SId, offset = Off, length = Len, fin = false,
+                data = binary:copy(<<"a">>, Len)
+            },
+            {ok, _, State1} = nquic_protocol_recv:handle_frame(Frame, credit_header(), State),
+            Dropped =
+                case Phase of
+                    stopped -> Len;
+                    open -> 0
+                end,
+            SM1 = SM#{offset := Off + Len, consumed := SC + Dropped},
+            {State1, credit_put(Idx, SM1, Dropped, Model)}
+    end;
+credit_apply({read, Idx}, State, Model) ->
+    case nquic_protocol:read_stream(Idx * 4, State) of
+        {ok, Data, _, State1} ->
+            #{consumed := SC} = SM = credit_stream_model(Idx, Model),
+            Len = byte_size(Data),
+            {State1, credit_put(Idx, SM#{consumed := SC + Len}, Len, Model)};
+        {error, _} ->
+            {State, Model}
+    end;
+credit_apply({reset, Idx}, State, Model) ->
+    case credit_stream_model(Idx, Model) of
+        #{phase := closed} ->
+            {State, Model};
+        #{offset := Off, consumed := SC} = SM ->
+            Frame = #reset_stream{stream_id = Idx * 4, app_error_code = 0, final_size = Off},
+            {ok, _, State1} = nquic_protocol_recv:handle_frame(Frame, credit_header(), State),
+            SM1 = SM#{consumed := Off, phase := closed},
+            {State1, credit_put(Idx, SM1, Off - SC, Model)}
+    end;
+credit_apply({stop, Idx}, State, Model) ->
+    case {credit_stream_model(Idx, Model), maps:is_key(Idx * 4, credit_streams(State))} of
+        {#{phase := open, offset := Off, consumed := SC} = SM, true} ->
+            {ok, State1} = nquic_protocol:stop_sending(Idx * 4, 0, State),
+            SM1 = SM#{consumed := Off, phase := stopped},
+            {State1, credit_put(Idx, SM1, Off - SC, Model)};
+        _ ->
+            {State, Model}
+    end.
+
+credit_ok(State0, State, Model, ConnWindow, StreamWindow) ->
+    #{consumed := Consumed} = Model,
+    Max0 = (State0#conn_state.flow)#conn_flow.local_max_data,
+    #conn_flow{local_max_data = Max, data_received = Received} = State#conn_state.flow,
+    Grant = min(Consumed + ConnWindow, ?VARINT_MAX),
+    ConnOk =
+        Max =< max(ConnWindow, Grant) andalso
+            (Max =:= Max0 orelse Max =:= Grant) andalso
+            Received - Consumed =< ConnWindow andalso
+            2 * (Max - Consumed) >= ConnWindow andalso
+            (Received =/= Consumed orelse Max > Received),
+    ConnOk andalso
+        lists:all(
+            fun({SId, Stream}) ->
+                credit_stream_ok(Stream, credit_stream_model(SId div 4, Model), StreamWindow)
+            end,
+            maps:to_list(credit_streams(State))
+        ).
+
+credit_stream_ok(Stream, #{consumed := SC, offset := Off, phase := Phase}, StreamWindow) ->
+    #stream_state{
+        recv_window = Window,
+        app_buffer_size = Buffered,
+        recv_state = RecvState
+    } = Stream,
+    Bounded = Window =< max(StreamWindow, SC + StreamWindow) andalso Buffered =< StreamWindow,
+    Live =
+        case {Phase, RecvState} of
+            {open, recv} ->
+                2 * (Window - SC) >= StreamWindow andalso (Off =/= SC orelse Window > Off);
+            _ -> true
+        end,
+    Bounded andalso Live.
+
+credit_allowed(SId, State) ->
+    #conn_flow{local_max_data = Max, data_received = Received} = State#conn_state.flow,
+    StreamRoom =
+        case maps:find(SId, credit_streams(State)) of
+            {ok, #stream_state{recv_window = 0}} -> 0;
+            {ok, #stream_state{recv_window = W, recv_max_offset = Off}} -> W - Off;
+            error -> nquic_flow:stream_recv_window(SId, State)
+        end,
+    max(0, min(StreamRoom, Max - Received)).
+
+credit_stream_model(Idx, #{streams := Streams}) ->
+    maps:get(Idx, Streams, #{offset => 0, consumed => 0, phase => open}).
+
+credit_put(Idx, SM, Added, #{consumed := C, streams := Streams} = Model) ->
+    Model#{consumed := C + Added, streams := Streams#{Idx => SM}}.
+
+credit_streams(#conn_state{streams_state = #conn_streams{streams = Streams}}) ->
+    Streams.
+
+credit_header() ->
+    #short_header{dcid = <<>>, packet_number = 0}.
