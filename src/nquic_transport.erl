@@ -9,6 +9,7 @@ connection ID management, and more.
 """.
 
 -include("nquic_transport.hrl").
+-include("nquic_varint.hrl").
 -export([decode/2, default_params/0, encode/1, with_flow_windows/2]).
 
 -export_type([
@@ -61,7 +62,6 @@ connection ID management, and more.
 -define(DEFAULT_ACK_DELAY_EXPONENT, 3).
 -define(DEFAULT_MAX_ACK_DELAY_MS, 25).
 -define(DEFAULT_ACTIVE_CID_LIMIT, 2).
--define(MAX_VARINT, 4611686018427387903).
 
 -spec apply_param(non_neg_integer(), binary(), params(), client | server) ->
     {ok, params()} | {error, term()}.
@@ -411,4 +411,4 @@ with_flow_windows(Windows, Params) ->
 
 -spec is_flow_window(term()) -> boolean().
 is_flow_window(Value) ->
-    is_integer(Value) andalso Value >= 0 andalso Value =< ?MAX_VARINT.
+    is_integer(Value) andalso Value >= 0 andalso Value =< ?VARINT_MAX.

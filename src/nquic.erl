@@ -415,10 +415,10 @@ A bad value is `{error, {opts, {invalid_option, Key}}}`.
     max_payload_size => pos_integer(),
     send_buffer => pos_integer(),
     send_timeout => timeout(),
-    initial_max_data => 0..4611686018427387903,
-    initial_max_stream_data_bidi_local => 0..4611686018427387903,
-    initial_max_stream_data_bidi_remote => 0..4611686018427387903,
-    initial_max_stream_data_uni => 0..4611686018427387903
+    initial_max_data => nquic_varint:t(),
+    initial_max_stream_data_bidi_local => nquic_varint:t(),
+    initial_max_stream_data_bidi_remote => nquic_varint:t(),
+    initial_max_stream_data_uni => nquic_varint:t()
 }.
 
 -doc """
@@ -570,6 +570,7 @@ connect(Host, Port, Opts) when is_map(Opts) ->
     congestion_control,
     slow_start
 ]).
+
 -define(FLOW_WINDOW_KEYS, [
     initial_max_data,
     initial_max_stream_data_bidi_local,
