@@ -34,7 +34,7 @@ The caller is responsible for:
     send_stream_capped/4,
     stop_sending/3
 ]).
--export([flush/1]).
+-export([flush/1, flush/2, has_send_pending/1]).
 -export([close/3, close_app/3]).
 -export([
     clear_dispatch_table/1,
@@ -59,7 +59,7 @@ The caller is responsible for:
     scale_ack_delay/2
 ]).
 
--export_type([event/0, state/0, timeout_action/0, timer_type/0]).
+-export_type([event/0, flush_limit/0, state/0, timeout_action/0, timer_type/0]).
 
 -type event() ::
     {stream_data, nquic:stream_id()}
@@ -82,6 +82,8 @@ The caller is responsible for:
 -type timeout_action() ::
     {set_timer, timer_type(), non_neg_integer()}
     | {cancel_timer, timer_type()}.
+
+-type flush_limit() :: pos_integer() | infinity.
 
 -type state() :: #conn_state{}.
 
@@ -276,12 +278,12 @@ dispatch_send_lookup({ok, StreamState0, Streams0}, StreamID, DataBin, Fin, State
             Error
     end.
 
--spec do_flush(all | control, state()) ->
+-spec do_flush(all | control, flush_limit(), state()) ->
     {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
-do_flush(AppFrames, State0) ->
+do_flush(AppFrames, Limit, State0) ->
     {InitPkts, State1} = nquic_protocol_send_queues:flush_initial(State0),
     {HsPkts, State2} = nquic_protocol_send_queues:flush_handshake(State1),
-    case flush_app_frames(AppFrames, State2) of
+    case flush_app_frames(AppFrames, Limit, State2) of
         {ok, AppPkts, State3} ->
             Packets = InitPkts ++ HsPkts ++ AppPkts,
             {PtoActions, State4} = flush_pto_actions(State0, State3),
@@ -296,11 +298,11 @@ do_flush(AppFrames, State0) ->
             end
     end.
 
--spec flush_app_frames(all | control, state()) ->
+-spec flush_app_frames(all | control, flush_limit(), state()) ->
     {ok, [iodata()], state()} | {ok, state()}.
-flush_app_frames(all, State) ->
-    nquic_protocol_send_queues:flush_app(State);
-flush_app_frames(control, State) ->
+flush_app_frames(all, Limit, State) ->
+    nquic_protocol_send_queues:flush_app(State, Limit);
+flush_app_frames(control, _Limit, State) ->
     nquic_protocol_send_queues:flush_app_control(State).
 
 -spec flush_pto_actions(state(), state()) -> {[timeout_action()], state()}.
@@ -374,7 +376,16 @@ flow_send_room(State, StreamState) ->
     {max(0, RMD - Sent), max(0, SMD - Off)}.
 
 -doc """
-Encrypt all queued frames into QUIC packets and return them.
+Encrypt every queued frame that the congestion window and the pacer
+allow into QUIC packets. Same as `flush/2` with the limit `infinity`.
+""".
+-spec flush(state()) ->
+    {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
+flush(State) ->
+    flush(State, infinity).
+
+-doc """
+Encrypt the queued frames into QUIC packets and return them.
 Returns `{ok, [iodata()], State, [timeout_action()]}` with packets
 and timer actions when there are frames to send, or `{ok, State}`
 if there is nothing to flush.
@@ -396,8 +407,15 @@ The packets are produced in encryption-level order: Initial first,
 then Handshake, then 1-RTT (application). Each is a separate datagram;
 there is no in-datagram coalescing today, so the wrapper sends each
 as an independent UDP datagram.
+`Limit` bounds the octets of the ack-eliciting 1-RTT packets of one
+flush. The stream data that does not fit stays queued, and
+`has_send_pending/1` returns `true` while the window has room for it.
+The caller sends the packets and calls `flush/2` again, so that the
+sent time of each packet stays close to the time that it leaves the
+socket (RFC 9002 §5.1). A limit below the size of one packet sends no
+1-RTT data.
 """.
--spec flush(state()) ->
+-spec flush(state(), flush_limit()) ->
     {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
 flush(
     #conn_state{
@@ -409,22 +427,43 @@ flush(
         },
         pending_ack_count = AckCount,
         streams_state = #conn_streams{pending_send_streams = PS}
-    } = State
+    } = State,
+    Limit
 ) when map_size(PS) =:= 0, AckCount < 2 ->
     case nquic_protocol_ack:is_ack_due(State) of
         false -> {ok, State};
-        true -> flush_paced(State)
+        true -> flush_paced(Limit, State)
     end;
-flush(State) ->
-    flush_paced(State).
+flush(State, Limit) ->
+    flush_paced(Limit, State).
 
--spec flush_paced(state()) -> {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
-flush_paced(State0) ->
+-doc """
+Whether STREAM or DATAGRAM data, or a 1-RTT frame, is queued while the
+congestion window has room. After a flush that `Limit` cut short, the
+caller flushes again while this holds.
+""".
+-spec has_send_pending(state()) -> boolean().
+has_send_pending(#conn_state{loss_state = undefined}) ->
+    false;
+has_send_pending(#conn_state{loss_state = LS} = State) ->
+    has_app_send(State) andalso nquic_loss:get_cwnd(LS) > nquic_loss:get_bytes_in_flight(LS).
+
+-spec has_app_send(state()) -> boolean().
+has_app_send(
+    #conn_state{flow = #conn_flow{pending_app_frames = [], pending_app_pre_encoded = []}} = State
+) ->
+    nquic_protocol_streams_send:has_pending_send(State);
+has_app_send(_State) ->
+    true.
+
+-spec flush_paced(flush_limit(), state()) ->
+    {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
+flush_paced(Limit, State0) ->
     case nquic_loss:pacer_check(State0#conn_state.loss_state, monotonic_us()) of
         pass ->
-            do_flush(all, State0);
+            do_flush(all, Limit, State0);
         {block, NextUs} ->
-            add_pacer_timer(NextUs, do_flush(paced_flush(State0), State0))
+            add_pacer_timer(NextUs, do_flush(paced_flush(State0), Limit, State0))
     end.
 
 -spec paced_flush(state()) -> all | control.

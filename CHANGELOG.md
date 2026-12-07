@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The send calls refuse data after a FIN on the same stream with `stream_closed`, whether the FIN is still queued or already sent. They queued the data past the final size of the stream, and the peer closed the connection with FINAL_SIZE_ERROR (RFC 9000 §4.5). An empty piece with FIN is still accepted
 - The send calls and `close_stream/2` refuse a unidirectional stream that the peer opened, and a peer stream that the peer has not opened, with `stream_state_error` (RFC 9000 §19.8). A stream that is closed and reclaimed gives `stream_closed`. They opened a stream with that ID
 - A stream that a window held before its first octet gets `{stream_writable, StreamId}` when the window opens. A `send_capped/4` that queued 0 octets, or a refused `send/3` or `send_fin/3`, did not store the stream limits, so the stream never became writable
+- `nquic_lib:flush/1` and `flush_notimers/1` build and send the 1-RTT data in chunks of at most 131072 octets, and build each chunk after the previous one is sent. A flush of a whole congestion window took one sent time before it built the first packet, so every RTT sample (RFC 9002 §5.1) counted the time that the flush took to build and send the window. The burst into the receive buffer of the peer is spread over the build time, and the debt that a burst left in the pacer is gone
 
 ## [1.2.0] - 2026-10-27
 

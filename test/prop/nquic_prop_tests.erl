@@ -920,7 +920,7 @@ capped_grant(Grant, #conn_state{flow = Flow, streams_state = SS} = State) ->
     }.
 
 capped_drain_all(State, Wire) ->
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State, infinity),
     Flow = State1#conn_state.flow,
     Frames = [F || {_, _, #stream{} = F} <- Flow#conn_flow.pending_app_pre_encoded],
     State2 = State1#conn_state{

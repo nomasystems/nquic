@@ -16,7 +16,7 @@ protocol family whenever a control or stream frame is produced.
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
 -export([
-    flush_app/1,
+    flush_app/2,
     flush_app_control/1,
     flush_handshake/1,
     flush_initial/1
@@ -67,11 +67,11 @@ enter_recovery(Before, #conn_state{loss_state = After} = State) ->
         false -> State
     end.
 
--spec flush_app(nquic_protocol:state()) ->
+-spec flush_app(nquic_protocol:state(), nquic_protocol:flush_limit()) ->
     {ok, [iodata()], nquic_protocol:state()} | {ok, nquic_protocol:state()}.
-flush_app(State0) ->
+flush_app(State0, Limit) ->
     State = nquic_protocol_streams_send:drain_pending_sends(
-        maybe_piggyback_ack(has_app_frames(State0), State0)
+        maybe_piggyback_ack(has_app_frames(State0), State0), Limit
     ),
     Flow0 = State#conn_state.flow,
     Pending = Flow0#conn_flow.pending_app_frames,
@@ -113,7 +113,7 @@ flush_app(State0) ->
             PreEncoded = ControlPre ++ StreamPre,
             Budget = nquic_protocol_send:packet_payload_budget(FlushState),
             Time = erlang:monotonic_time(microsecond),
-            flush_app_many(PreEncoded, Budget, Time, FlushState)
+            flush_app_many(PreEncoded, Budget, Time, Limit, FlushState)
     end.
 
 -doc """
@@ -140,7 +140,7 @@ flush_app_control(State0) ->
             PreEncoded = pre_encode(sort_frames(lists:reverse(ControlRev))),
             Budget = nquic_protocol_send:packet_payload_budget(FlushState),
             Time = erlang:monotonic_time(microsecond),
-            flush_app_many(PreEncoded, Budget, Time, FlushState)
+            flush_app_many(PreEncoded, Budget, Time, infinity, FlushState)
     end.
 
 -spec has_app_frames(nquic_protocol:state()) -> boolean().
@@ -172,10 +172,14 @@ pre_encode(Frames) ->
     ].
 
 -spec flush_app_many(
-    [nquic_protocol_send:pre_encoded()], pos_integer(), integer(), nquic_protocol:state()
+    [nquic_protocol_send:pre_encoded()],
+    pos_integer(),
+    integer(),
+    nquic_protocol:flush_limit(),
+    nquic_protocol:state()
 ) -> {ok, [iodata()], nquic_protocol:state()} | {ok, nquic_protocol:state()}.
-flush_app_many(PreEncoded0, Budget, Time, State0) ->
-    {PreEncoded, State} = cwnd_gate(PreEncoded0, Budget, State0),
+flush_app_many(PreEncoded0, Budget, Time, Limit, State0) ->
+    {PreEncoded, State} = cwnd_gate(PreEncoded0, Budget, Limit, State0),
     {Packets, State1} =
         case (State#conn_state.crypto)#conn_crypto.app_send_keys of
             undefined ->
@@ -201,7 +205,7 @@ flush_app_one(
     {ok, State};
 flush_app_one(PreEncoded0, Time, State0) ->
     Budget = nquic_protocol_send:packet_payload_budget(State0),
-    case cwnd_gate(PreEncoded0, Budget, State0) of
+    case cwnd_gate(PreEncoded0, Budget, infinity, State0) of
         {[], State} ->
             {ok, State};
         {PreEncoded, State} ->
@@ -237,13 +241,21 @@ ack-eliciting frames stay queued in order. One packet can exceed the
 window when `cwnd_exempt` is set by a PTO (RFC 9002 §6.2.4) or on entry
 to recovery (RFC 9002 §7.3.2). Every 1-RTT flush clears the flag. The
 packing is skipped when the flush fits at one packet per frame.
+`Limit` caps the room below the window.
 """.
--spec cwnd_gate([nquic_protocol_send:pre_encoded()], pos_integer(), nquic_protocol:state()) ->
+-spec cwnd_gate(
+    [nquic_protocol_send:pre_encoded()],
+    pos_integer(),
+    nquic_protocol:flush_limit(),
+    nquic_protocol:state()
+) ->
     {[nquic_protocol_send:pre_encoded()], nquic_protocol:state()}.
-cwnd_gate(PreEncoded, _Budget, #conn_state{loss_state = undefined} = State) ->
+cwnd_gate(PreEncoded, _Budget, _Limit, #conn_state{loss_state = undefined} = State) ->
     {PreEncoded, State};
-cwnd_gate(PreEncoded, Budget, #conn_state{loss_state = LS, flow = Flow} = State) ->
-    Room = nquic_loss:get_cwnd(LS) - nquic_loss:get_bytes_in_flight(LS),
+cwnd_gate(PreEncoded, Budget, Limit, #conn_state{loss_state = LS, flow = Flow} = State) ->
+    Room = nquic_protocol_streams_send:cap_to_limit(
+        nquic_loss:get_cwnd(LS) - nquic_loss:get_bytes_in_flight(LS), Limit
+    ),
     Overhead = nquic_protocol_send:packet_overhead(State),
     {Send, Deferred} =
         case worst_case_bytes(PreEncoded, Overhead, 0) =< Room of
