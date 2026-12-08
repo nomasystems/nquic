@@ -959,14 +959,20 @@ Section 3.5). See `nquic_protocol_streams:stop_sending/3`.
 stop_sending(StreamID, AppErrorCode, State) ->
     nquic_protocol_streams:stop_sending(StreamID, AppErrorCode, State).
 
--doc "Reset a stream with an application error code.".
+-doc """
+Reset the send side of a stream with an application error code (RFC 9000
+Section 3.1). A unidirectional stream that the peer opened has no send
+side and gives `stream_state_error` (RFC 9000 Section 19.4).
+""".
 -spec reset_stream(nquic:stream_id(), non_neg_integer(), state()) ->
-    {ok, state()} | {error, term()}.
+    {ok, state()} | {error, unknown_stream | stream_state_error}.
 reset_stream(StreamID, ErrorCode, State) ->
-    #conn_state{streams_state = SS} = State,
+    #conn_state{role = Role, streams_state = SS} = State,
     #conn_streams{streams = Streams} = SS,
-    case maps:find(StreamID, Streams) of
-        {ok, Stream} ->
+    case {maps:find(StreamID, Streams), nquic_frame_handler:i_can_send(StreamID, Role)} of
+        {{ok, _}, false} ->
+            {error, stream_state_error};
+        {{ok, Stream}, true} ->
             #stream_state{send_state = SendState, send_offset = SendOffset} = Stream,
             case SendState of
                 S when S =:= reset_sent; S =:= reset_recvd; S =:= data_recvd ->
@@ -995,7 +1001,7 @@ reset_stream(StreamID, ErrorCode, State) ->
                     ),
                     {ok, State3}
             end;
-        error ->
+        {error, _} ->
             {error, unknown_stream}
     end.
 

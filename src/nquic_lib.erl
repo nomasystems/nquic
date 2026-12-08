@@ -298,9 +298,13 @@ open_stream(Ctx, Opts) ->
             Err
     end.
 
--doc "Reset a stream with an error code.".
+-doc """
+Reset the send side of a stream with an error code. Returns
+`{error, stream_state_error}` for a unidirectional stream that the peer
+opened, which has no send side. Use `stop_sending/3` for that stream.
+""".
 -spec reset_stream(nquic:ctx(), nquic:stream_id(), non_neg_integer()) ->
-    {ok, nquic:ctx()} | {error, term()}.
+    {ok, nquic:ctx()} | {error, unknown_stream | stream_state_error}.
 reset_stream(Ctx, StreamId, ErrorCode) ->
     case nquic_protocol:reset_stream(StreamId, ErrorCode, nquic_ctx:state(Ctx)) of
         {ok, State1} ->

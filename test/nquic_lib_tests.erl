@@ -969,6 +969,20 @@ open_stream_after_refused_send_returns_that_id_test() ->
     ?assertEqual(0, StreamId),
     ?assertMatch({ok, 3, _}, nquic_lib:send_capped_noflush(Ctx1, StreamId, <<"abc">>, fin)).
 
+reset_peer_uni_stream_refused_test() ->
+    State0 = make_state(),
+    SS0 = State0#conn_state.streams_state,
+    State = State0#conn_state{
+        streams_state = SS0#conn_streams{
+            streams = #{3 => nquic_stream_statem:new(3, uni)},
+            max_peer_uni_stream_id = 3
+        }
+    },
+    ?assertEqual({error, stream_state_error}, nquic_protocol:reset_stream(3, 7, State)),
+    ?assertEqual(
+        {error, stream_state_error}, nquic_lib:reset_stream(make_ctx_with_state(State), 3, 7)
+    ).
+
 assert_send_refused(Reason, Ctx, StreamId) ->
     ?assertEqual({error, Reason}, nquic_lib:send(Ctx, StreamId, <<"def">>)),
     ?assertEqual({error, Reason}, nquic_lib:send_fin(Ctx, StreamId, <<"def">>)),
