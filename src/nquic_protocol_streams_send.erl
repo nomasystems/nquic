@@ -6,7 +6,7 @@ Pure functions over `#conn_state{}` that turn buffered outbound stream
 bytes into STREAM frames and maintain the indices that keep the flush
 path O(1) in the number of idle streams.
 
-The drain engine (`drain_pending_sends/1`, `drain_round_robin/2`,
+The drain engine (`drain_pending_sends/2`, `drain_round_robin/2`,
 `drain_streams/3`, `drain_streams_capped/4`, `drain_one_stream/4`,
 `drain_chunks/5`, `drain_chunks_loop/11`, `emit_lone_fin/5`,
 `peel_bytes/2,3`) walks the `pending_send_streams` index, sizing each
@@ -34,7 +34,8 @@ delegated to `nquic_protocol_streams_lifecycle`.
     check_writable_1byte/2,
     clear_blocked/2,
     clear_pending_send/2,
-    drain_pending_sends/1,
+    cap_to_limit/2,
+    drain_pending_sends/2,
     has_pending_send/1,
     is_writable/2,
     mark_blocked/2,
@@ -271,29 +272,35 @@ drain_one_stream(StreamID, Stream, Budget, State) ->
 Walk all streams with buffered outbound data and produce STREAM frames.
 Each frame is sized to fit in one MTU-bounded short-header packet and
 is queued onto `pending_app_frames`. The per-connection cwnd headroom
-caps the total bytes drained per call: anything that doesn't fit stays
-in the stream's `pending_send_data` and is drained on the next flush
+caps the total bytes drained per call, and `Limit` caps it further.
+Anything that does not fit stays in the stream's `pending_send_data`
+and is drained on the next flush
 (typically triggered when an ACK frees `bytes_in_flight`).
 Iterates the `pending_send_streams` index rather than the full streams
 map, so connections with many idle streams pay only for the ones with
 buffered bytes or a latched FIN.
 """.
--spec drain_pending_sends(nquic_protocol:state()) -> nquic_protocol:state().
+-spec drain_pending_sends(nquic_protocol:state(), nquic_protocol:flush_limit()) ->
+    nquic_protocol:state().
 drain_pending_sends(
-    #conn_state{streams_state = #conn_streams{pending_send_streams = PS}} = State
+    #conn_state{streams_state = #conn_streams{pending_send_streams = PS}} = State, _Limit
 ) when map_size(PS) =:= 0 ->
     State;
-drain_pending_sends(State) ->
+drain_pending_sends(State, Limit) ->
     PS = (State#conn_state.streams_state)#conn_streams.pending_send_streams,
+    Budget = cap_to_limit(cwnd_budget(State), Limit),
     case map_size(PS) of
         1 ->
-            CwndBudget = cwnd_budget(State),
-            {_, State1} = drain_streams(maps:keys(PS), CwndBudget, State),
+            {_, State1} = drain_streams(maps:keys(PS), Budget, State),
             State1;
         _ ->
-            CwndBudget = cwnd_budget(State),
-            drain_round_robin(CwndBudget, State)
+            drain_round_robin(Budget, State)
     end.
+
+-doc "`Bytes`, at most `Limit`.".
+-spec cap_to_limit(integer(), nquic_protocol:flush_limit()) -> integer().
+cap_to_limit(Bytes, infinity) -> Bytes;
+cap_to_limit(Bytes, Limit) -> min(Bytes, Limit).
 
 -spec drain_round_robin(non_neg_integer(), nquic_protocol:state()) ->
     nquic_protocol:state().
@@ -454,7 +461,7 @@ mark_buffer_blocked(StreamID, #conn_state{streams_state = SS0} = State) ->
 Add `StreamID` to the pending-send index. Idempotent.
 Call after any operation that grows `pending_send_data` or latches
 `pending_send_fin` on a live stream. Maintaining the index allows
-`flush/1` and `drain_pending_sends/1` to short-circuit in O(1).
+`flush/1` and `drain_pending_sends/2` to short-circuit in O(1).
 """.
 -spec mark_pending_send(nquic:stream_id(), nquic_protocol:state()) ->
     nquic_protocol:state().

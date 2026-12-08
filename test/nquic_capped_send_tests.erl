@@ -96,7 +96,7 @@ buffer_limited_stream_not_writable_while_buffer_full_test() ->
 buffer_limited_stream_writable_after_drain_test() ->
     State = state(#{buffer => 1000}),
     {ok, 1000, State1} = capped(binary:copy(<<"a">>, 4000), nofin, State),
-    State2 = nquic_protocol_streams_send:drain_pending_sends(State1),
+    State2 = nquic_protocol_streams_send:drain_pending_sends(State1, infinity),
     ?assertEqual(0, (stream(State2))#stream_state.pending_send_size),
     {ok, Events, State3} = max_data(2 * ?LARGE, State2),
     ?assertEqual([{stream_writable, ?SID}], Events),

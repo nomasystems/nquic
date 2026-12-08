@@ -89,6 +89,8 @@ have no listener, and never receive it.
 
 -export([ctx_connected/1, ctx_dispatch/1, ctx_peer/1, ctx_socket/1, ctx_state/1, ctx_timers/1]).
 
+-define(FLUSH_CHUNK_BYTES, 131072).
+
 %%%-----------------------------------------------------------------------------
 %% SEND / RECV
 %%%-----------------------------------------------------------------------------
@@ -356,6 +358,11 @@ Flush pending frames into packets and send them.
 Encrypts queued frames, sends the resulting packets via the socket,
 and schedules any timer updates.
 
+The 1-RTT data goes out in chunks of at most 131072 octets. Each chunk
+is built and sent before the next is built, so that the sent time of a
+packet is close to the time that it leaves the socket. The flush goes
+on while the congestion window and the pacer allow.
+
 The ACK of a single request packet stays pending when nothing else is
 queued and no data of this endpoint is in flight. The response that the
 owner writes next carries the ACK in the same packet. If no response
@@ -373,23 +380,8 @@ syscalls.
 """.
 -spec flush_notimers(nquic:ctx()) -> {ok, nquic:ctx()}.
 flush_notimers(Ctx) ->
-    State = nquic_ctx:state(Ctx),
-    case nquic_protocol:flush(State) of
-        {ok, Packets, State1, _TimerActions} ->
-            Socket = nquic_ctx:socket(Ctx),
-            State2 = nquic_lib_timer:maybe_apply_ecn_transition(Socket, State1),
-            nquic_conn_metrics:bytes_out(State2, iolist_size(Packets)),
-            nquic_lib_socket:send_packets(
-                Socket,
-                State2#conn_state.peer,
-                nquic_ctx:connected(Ctx),
-                State2#conn_state.gso_size,
-                Packets
-            ),
-            {ok, nquic_ctx:set_state(Ctx, State2)};
-        {ok, State1} ->
-            {ok, nquic_ctx:set_state(Ctx, State1)}
-    end.
+    {Ctx1, _TimerActions} = flush_chunks(Ctx, []),
+    {ok, Ctx1}.
 
 -doc """
 Process an incoming packet.
@@ -938,8 +930,13 @@ flush_credit(_State0, _State1, Ctx) ->
 
 -spec flush_ctx(nquic:ctx()) -> {ok, nquic:ctx()}.
 flush_ctx(Ctx) ->
-    State = nquic_ctx:state(Ctx),
-    case nquic_protocol:flush(State) of
+    {Ctx1, TimerActions} = flush_chunks(Ctx, []),
+    {ok, nquic_lib_timer:apply_timer_actions(Ctx1, lists:ukeysort(2, TimerActions))}.
+
+-spec flush_chunks(nquic:ctx(), [nquic_protocol:timeout_action()]) ->
+    {nquic:ctx(), [nquic_protocol:timeout_action()]}.
+flush_chunks(Ctx, NewestFirst) ->
+    case nquic_protocol:flush(nquic_ctx:state(Ctx), ?FLUSH_CHUNK_BYTES) of
         {ok, Packets, State1, TimerActions} ->
             Socket = nquic_ctx:socket(Ctx),
             State2 = nquic_lib_timer:maybe_apply_ecn_transition(Socket, State1),
@@ -951,13 +948,22 @@ flush_ctx(Ctx) ->
                 State2#conn_state.gso_size,
                 Packets
             ),
-            Ctx1 = nquic_lib_timer:apply_timer_actions(
-                nquic_ctx:set_state(Ctx, State2), TimerActions
-            ),
-            {ok, Ctx1};
+            Ctx1 = nquic_ctx:set_state(Ctx, State2),
+            NewestFirst1 = lists:reverse(TimerActions, NewestFirst),
+            case flush_again(Packets, TimerActions, State2) of
+                true -> flush_chunks(Ctx1, NewestFirst1);
+                false -> {Ctx1, NewestFirst1}
+            end;
         {ok, State1} ->
-            {ok, nquic_ctx:set_state(Ctx, State1)}
+            {nquic_ctx:set_state(Ctx, State1), NewestFirst}
     end.
+
+-spec flush_again([iodata()], [nquic_protocol:timeout_action()], nquic_protocol:state()) ->
+    boolean().
+flush_again([], _TimerActions, _State) ->
+    false;
+flush_again([_ | _], TimerActions, State) ->
+    not lists:keymember(pace, 2, TimerActions) andalso nquic_protocol:has_send_pending(State).
 
 -spec recv_direct_ready(nquic:ctx(), nquic_socket:t()) ->
     {ok, [nquic_protocol:event()], nquic:ctx()} | {error, term(), nquic:ctx()}.

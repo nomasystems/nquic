@@ -3358,12 +3358,12 @@ drained_stream_frames(State) ->
 drain_pending_sends_empty_test() ->
     State = minimal_protocol_state(),
     ?assertNot(nquic_protocol_streams_send:has_pending_send(State)),
-    ?assertEqual(State, nquic_protocol_streams_send:drain_pending_sends(State)).
+    ?assertEqual(State, nquic_protocol_streams_send:drain_pending_sends(State, infinity)).
 
 drain_pending_sends_single_frame_test() ->
     Payload = <<"hello world">>,
     State0 = state_with_buffered_stream(0, bidi, Payload, false),
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State0),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State0, infinity),
     Frames = drained_stream_frames(State1),
     ?assertMatch([#stream{stream_id = 0, offset = 0, fin = false}], Frames),
     [#stream{data = FrameData}] = Frames,
@@ -3377,7 +3377,7 @@ drain_pending_sends_splits_into_mtu_chunks_test() ->
     Size = 9000,
     Payload = binary:copy(<<"a">>, Size),
     State0 = state_with_buffered_stream(0, bidi, Payload, true),
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State0),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State0, infinity),
     Frames = lists:reverse(drained_stream_frames(State1)),
     Budget = nquic_protocol_send:packet_payload_budget(State0),
     lists:foreach(
@@ -3411,7 +3411,7 @@ drain_pending_sends_caps_at_cwnd_test() ->
     OneMB = 1024 * 1024,
     Payload = binary:copy(<<"a">>, OneMB),
     State0 = state_with_buffered_stream(0, bidi, Payload, true),
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State0),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State0, infinity),
     Frames = drained_stream_frames(State1),
     Budget = nquic_protocol_send:packet_payload_budget(State0),
     DrainedBytes = lists:foldl(
@@ -3433,7 +3433,7 @@ drain_pending_sends_caps_at_cwnd_test() ->
 
 drain_pending_sends_emits_lone_fin_test() ->
     State0 = state_with_buffered_stream(0, bidi, <<>>, true),
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State0),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State0, infinity),
     Frames = drained_stream_frames(State1),
     ?assertMatch([#stream{stream_id = 0, offset = 0, fin = true, data = <<>>}], Frames),
     Streams = (State1#conn_state.streams_state)#conn_streams.streams,
@@ -3487,7 +3487,7 @@ drain_pending_sends_round_robin_fairness_test() ->
         {12, bidi, Payload, true}
     ],
     State0 = state_with_buffered_streams(Specs),
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State0),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State0, infinity),
     Streams = (State1#conn_state.streams_state)#conn_streams.streams,
     PerStreamRemaining = [
         (maps:get(SID, Streams))#stream_state.pending_send_size
@@ -3516,7 +3516,7 @@ drain_pending_sends_round_robin_small_stream_completes_test() ->
         {12, bidi, LargePayload, true}
     ],
     State0 = state_with_buffered_streams(Specs),
-    State1 = nquic_protocol_streams_send:drain_pending_sends(State0),
+    State1 = nquic_protocol_streams_send:drain_pending_sends(State0, infinity),
     Streams = (State1#conn_state.streams_state)#conn_streams.streams,
     #{0 := Stream0} = Streams,
     ?assertEqual(0, Stream0#stream_state.pending_send_size),
