@@ -2565,7 +2565,9 @@ read_stream_reader_driven_max_data_test() ->
 send_blocked_conn_emits_data_blocked_test() ->
     S0 = minimal_protocol_state(),
     Flow0 = S0#conn_state.flow,
-    S1 = S0#conn_state{flow = Flow0#conn_flow{remote_max_data = 5, data_sent = 0}},
+    {ok, 0, S1} = nquic_protocol:open_stream(
+        #{type => bidi}, S0#conn_state{flow = Flow0#conn_flow{remote_max_data = 5, data_sent = 0}}
+    ),
     {error, {conn_flow_control_blocked, 5}, S2} =
         nquic_protocol:send_stream(0, <<"hello world">>, fin, S1),
     ?assertEqual(
