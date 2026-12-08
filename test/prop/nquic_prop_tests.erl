@@ -95,6 +95,9 @@ capped_send_delivery_prop_test_() ->
 recv_credit_bounded_prop_test_() ->
     {timeout, 60, ?_assert(triq:check(triq:numtests(500, prop_recv_credit_bounded())))}.
 
+send_round_robin_spread_prop_test_() ->
+    {timeout, 60, ?_assert(triq:check(triq:numtests(300, prop_send_round_robin_spread())))}.
+
 
 varint() ->
     ?LET(Bits, int(0, 62),
@@ -1102,3 +1105,36 @@ credit_streams(#conn_state{streams_state = #conn_streams{streams = Streams}}) ->
 
 credit_header() ->
     #short_header{dcid = <<>>, packet_number = 0}.
+
+%% Equal backlogs drained with random limits: after every call, no stream
+%% has used more than two shares of budget (frame octets) beyond another.
+prop_send_round_robin_spread() ->
+    ?FORALL(
+        {N, Limits},
+        {int(2, 24), non_empty(list(int(1, 12000)))},
+        begin
+            State0 = nquic_send_round_robin_tests:buffered_streams(N, 1 bsl 20),
+            PB = nquic_protocol_send:packet_payload_budget(State0),
+            Bound = 2 * max(PB, lists:max(Limits) div N),
+            Drained = maps:from_list([{4 * I, 0} || I <- lists:seq(0, N - 1)]),
+            rr_spread_holds(Limits, Bound, Drained, State0)
+        end
+    ).
+
+rr_spread_holds([], _Bound, _Drained, _State) ->
+    true;
+rr_spread_holds([Limit | Rest], Bound, Drained, State) ->
+    {Frames, State1} = nquic_send_round_robin_tests:drain_round(Limit, State),
+    Drained1 = lists:foldl(
+        fun(#stream{stream_id = Id, offset = Off, length = Len}, A) ->
+            Size = nquic_protocol_streams_send:stream_frame_size(Id, Off, Len),
+            A#{Id := maps:get(Id, A) + Size}
+        end,
+        Drained,
+        Frames
+    ),
+    Octets = maps:values(Drained1),
+    case lists:max(Octets) - lists:min(Octets) =< Bound of
+        true -> rr_spread_holds(Rest, Bound, Drained1, State1);
+        false -> false
+    end.

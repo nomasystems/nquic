@@ -81,6 +81,7 @@
     pending_streams = queue:new() :: queue:queue(nquic:stream_id()),
     blocked_streams = #{} :: #{nquic:stream_id() => true | buffer},
     pending_send_streams = #{} :: #{nquic:stream_id() => true},
+    send_cursor = {0, 0} :: {nquic:stream_id(), non_neg_integer()},
     send_buffer_high_water = 1048576 :: pos_integer(),
     send_timeout = infinity :: timeout(),
     send_waiters = queue:new() :: queue:queue(nquic_conn_send_waiters:t())
