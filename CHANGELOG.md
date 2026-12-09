@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
 ### Added
 
 - `nquic_lib:recv/3` with `#{stream_credit => on_consume}`, and `nquic_lib:consume/3`. The read returns the connection credit at once and holds the stream credit until `consume/3`
