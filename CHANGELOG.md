@@ -9,29 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `nquic_lib:stop_sending/3`: stop reading a stream. The call sends STOP_SENDING (RFC 9000 §3.5), drops the buffered data, and gives the credit of that data and of every later octet of the stream back to the peer. A lost STOP_SENDING goes out again until the final size of the stream is known
-- `nquic_lib:send_capped/4` and `nquic_lib:send_capped_noflush/4`: queue the part of a piece that the flow control windows and the send buffer allow, and return the count of octets queued. FIN goes out with the last octet. A `{stream_writable, StreamId}` event follows a partial send. A window limit sends DATA_BLOCKED or STREAM_DATA_BLOCKED one time for each limit (RFC 9000 §4.1)
-- `initial_max_data`, `initial_max_stream_data_bidi_local`, `initial_max_stream_data_bidi_remote` and `initial_max_stream_data_uni` keys in the `transport` submap of `nquic:listen/2` and `nquic:connect/3`: the receive windows that the endpoint advertises (RFC 9000 §18.2). A bad value is `{error, {opts, {invalid_option, Key}}}`
+- `nquic_lib:stop_sending/3`: stop reading a stream (RFC 9000 §3.5). Its buffered and later octets give their credit back. A lost STOP_SENDING is sent again
+- `nquic_lib:send_capped/4` and `send_capped_noflush/4`: queue what the windows and the send buffer allow, and return the count. `{stream_writable, StreamId}` follows a partial send
+- `initial_max_data` and `initial_max_stream_data_*` keys in the `transport` submap of `listen/2` and `connect/3` (RFC 9000 §18.2). A bad value gives `{error, {opts, {invalid_option, Key}}}`
 
 ### Changed
 
-- Receive credit follows consumption. MAX_STREAM_DATA and MAX_DATA move the limit to the octets consumed plus one window, when less than half of a window is free. An octet is consumed when `nquic_lib:recv/2` returns it, when `stop_sending/3` drops it, or when the peer resets its stream. The receive buffer of a stream holds at most its window, and the buffers of a connection hold at most `initial_max_data`. Data that arrives does not move a limit. The owner must read every accepted stream to its end or stop it, or the peer stops sending when the windows are full
-- The `{stream_writable, StreamId}` events of one turn come in stream ID order. They came in the order of an internal map, so with more than 32 blocked streams an owner that sent in event order starved the streams at the end of that order
-- `nquic_lib:recv/2` sends the MAX_STREAM_DATA or MAX_DATA frame that a read frees
-- DATA_BLOCKED and STREAM_DATA_BLOCKED from the peer send the current limit again when it is above the limit of the peer, and grant no more credit
+- Receive credit follows consumption, not arrival. A read, `stop_sending/3` or a peer reset frees credit, and `recv/2` sends the window update at once. The owner must read or stop every accepted stream
+- DATA_BLOCKED and STREAM_DATA_BLOCKED resend the current limit and grant no more credit
+- The `{stream_writable, StreamId}` events of one turn come in stream ID order
 
 ### Fixed
 
-- The MAX_STREAM_DATA that refreshes a stream window, and the answer to STREAM_DATA_BLOCKED, use the window of the stream type. They used `initial_max_stream_data_bidi_local` for every stream
-- A DATA_BLOCKED or STREAM_DATA_BLOCKED near 2^62 no longer crashes the owner with a limit that does not fit in a varint. Every limit is capped at 2^62-1
-- The send calls refuse data after a FIN on the same stream with `stream_closed`, whether the FIN is still queued or already sent. They queued the data past the final size of the stream, and the peer closed the connection with FINAL_SIZE_ERROR (RFC 9000 §4.5). An empty piece with FIN is still accepted
-- The send calls and `close_stream/2` refuse a unidirectional stream that the peer opened, and a peer stream that the peer has not opened, with `stream_state_error` (RFC 9000 §19.8). A stream that is closed and reclaimed gives `stream_closed`. They opened a stream with that ID
-- The send calls and `close_stream/2` refuse a local stream that `open_stream/2` has not returned with `stream_state_error`. They opened the stream without the check against the stream limit of the peer (RFC 9000 §4.6), and a later `open_stream/2` returned the same ID and replaced the live stream
-- `nquic_lib:reset_stream/3` refuses a unidirectional stream that the peer opened with `stream_state_error`. It queued RESET_STREAM on a stream with no send side, and the peer closed the connection with STREAM_STATE_ERROR (RFC 9000 §19.4)
-- A stream that a window held before its first octet gets `{stream_writable, StreamId}` when the window opens. A `send_capped/4` that queued 0 octets, or a refused `send/3` or `send_fin/3`, did not store the stream limits, so the stream never became writable
-- `nquic_lib:flush/1` and `flush_notimers/1` build and send the 1-RTT data in chunks of at most 131072 octets, and build each chunk after the previous one is sent. A flush of a whole congestion window took one sent time before it built the first packet, so every RTT sample (RFC 9002 §5.1) counted the time that the flush took to build and send the window. The burst into the receive buffer of the peer is spread over the build time, and the debt that a burst left in the pacer is gone
-- A flush shares the congestion window between the streams with queued data in stream ID order. The next flush starts at the stream where the last one stopped. Every flush started at the first stream of an internal map. A flush often has room for fewer packets than there are streams, so the same streams sent every time. With more than 32 streams that order is fixed, and the streams at its end waited for all the others
-- The pacer bucket holds at least 4 ms of the pacing rate. It held 10 packets, so a `pace` timer that fired 1 to 2 ms late lost the credit of the time past the bucket, and a sender that the timer woke delivered half of the pacing rate or less
+- MAX_STREAM_DATA uses the window of the stream type, not always `initial_max_stream_data_bidi_local`
+- Every flow control limit is capped at 2^62-1. A BLOCKED frame near 2^62 crashed the owner
+- The send calls refuse data after FIN with `stream_closed` (RFC 9000 §4.5)
+- The send calls and `close_stream/2` refuse a peer unidirectional stream and an unopened stream with `stream_state_error`, and a reclaimed stream with `stream_closed` (RFC 9000 §4.6, §19.8)
+- `nquic_lib:reset_stream/3` refuses a peer unidirectional stream with `stream_state_error` (RFC 9000 §19.4)
+- A stream that a window held before its first octet gets `{stream_writable, StreamId}` when the window opens
+- `flush/1` sends 1-RTT data in chunks of at most 131072 octets. RTT samples no longer include the build time of a whole window (RFC 9002 §5.1)
+- A flush shares the congestion window between streams in turn, from the stream where the last flush stopped. Streams late in an internal map order starved
+- The pacer bucket holds at least 4 ms of the pacing rate. A late `pace` timer halved the send rate
 
 ## [1.2.0] - 2026-10-27
 
