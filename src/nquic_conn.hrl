@@ -20,6 +20,7 @@
     recv_max_offset = 0 :: non_neg_integer(),
     recv_window = 0 :: non_neg_integer(),
     recv_consumed = 0 :: non_neg_integer(),
+    recv_held = 0 :: non_neg_integer(),
     recv_stopped = false :: boolean(),
 
     recv_buffer = gb_trees:empty() ::

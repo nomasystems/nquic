@@ -28,6 +28,7 @@ The caller is responsible for:
 -export([handle_packet/3, handle_packet/4, handle_packet_notimers/3, handle_packet_notimers/4]).
 -export([
     close_stream/2,
+    consume_stream/3,
     open_stream/2,
     reset_stream/3,
     send_datagram/2,
@@ -47,6 +48,7 @@ The caller is responsible for:
     peercert/1,
     pending_stream_ids/1,
     read_stream/2,
+    read_stream/3,
     socket_connected/1
 ]).
 -export([handle_handshake_timeout/3, handle_timeout/2]).
@@ -909,7 +911,17 @@ a queued MAX_STREAM_DATA or MAX_DATA frame for the next flush.
 """.
 -spec read_stream(nquic:stream_id(), state()) ->
     {ok, binary(), boolean(), state()} | {error, term()}.
-read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
+read_stream(StreamID, State) ->
+    read_stream(StreamID, on_read, State).
+
+-doc """
+Same as `read_stream/2`. With `on_consume` the octets read return their
+connection credit, and the stream holds their stream credit until
+`consume_stream/3` releases it.
+""".
+-spec read_stream(nquic:stream_id(), nquic:stream_credit(), state()) ->
+    {ok, binary(), boolean(), state()} | {error, no_data | stream_not_found}.
+read_stream(StreamID, Credit, #conn_state{streams_state = SS} = State) ->
     #conn_streams{streams = Streams} = SS,
     case maps:find(StreamID, Streams) of
         {ok,
@@ -925,7 +937,10 @@ read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
                     false -> RecvState
                 end,
             NewStream = Stream#stream_state{
-                app_buffer = [], app_buffer_size = 0, recv_state = NewRecvState
+                app_buffer = [],
+                app_buffer_size = 0,
+                recv_state = NewRecvState,
+                recv_held = held_after(Credit, Size, Stream)
             },
             State1 = nquic_protocol_streams:return_credit(StreamID, NewStream, Size, State),
             State2 =
@@ -949,6 +964,12 @@ read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
         error ->
             {error, stream_not_found}
     end.
+
+-spec held_after(nquic:stream_credit(), non_neg_integer(), #stream_state{}) -> non_neg_integer().
+held_after(on_read, _Size, #stream_state{recv_held = Held}) ->
+    Held;
+held_after(on_consume, Size, #stream_state{recv_held = Held}) ->
+    Held + Size.
 
 -doc """
 Reset the send side of a stream with an application error code (RFC 9000
@@ -1145,6 +1166,15 @@ Section 3.5). See `nquic_protocol_streams:stop_sending/3`.
     {ok, state()} | {error, stream_not_found | stream_state_error}.
 stop_sending(StreamID, AppErrorCode, State) ->
     nquic_protocol_streams:stop_sending(StreamID, AppErrorCode, State).
+
+-doc """
+Release `Octets` of the stream credit that reads with `on_consume` hold on
+stream `StreamID`. See `nquic_protocol_streams:consume/3`.
+""".
+-spec consume_stream(nquic:stream_id(), non_neg_integer(), state()) ->
+    {ok, state()} | {error, stream_not_found | {exceeds_held, non_neg_integer()}}.
+consume_stream(StreamID, Octets, State) ->
+    nquic_protocol_streams:consume(StreamID, Octets, State).
 
 -spec store_stream(
     nquic:stream_id(), #stream_state{}, #{nquic:stream_id() => #stream_state{}}, state()

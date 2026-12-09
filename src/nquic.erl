@@ -187,6 +187,17 @@ with `nquic_lib:stop_sending/3`. A stream that the owner leaves unread
 holds its share of the connection window, and the peer stops sending
 when the connection window is full.
 
+A read with `nquic_lib:recv/3` and `#{stream_credit => on_consume}`
+gives the connection credit of its octets back at once, and holds their
+stream credit until `nquic_lib:consume/3` releases it. The peer then
+sends at most one stream window past the octets that the owner
+released. HTTP/2 does the same when it sends WINDOW_UPDATE after the
+application takes the data. A stream that the owner reads this way and
+never consumes stops at one window. The held octets are in the memory of
+the owner, not in nquic. The bound on the held octets of one connection
+is the open streams times the stream window, not `initial_max_data`. With the default stream window of 1048576 octets,
+100 open streams can hold 100 MiB.
+
 ## Datagrams
 
 RFC 9221 unreliable datagrams are supported when both peers
@@ -240,7 +251,9 @@ on the inner shape.
     listen_opts/0,
     listener/0,
     listener_metrics/0,
+    recv_opts/0,
     stop_listener_opts/0,
+    stream_credit/0,
     stream_id/0,
     stream_opts/0,
     tls_opts/0,
@@ -295,6 +308,20 @@ Options for `open_stream/2` and `nquic_lib:open_stream/2`. Defaults
 to a bidirectional stream if omitted entirely.
 """.
 -type stream_opts() :: #{type => bidi | uni}.
+
+-doc """
+When a read gives the stream flow control credit of its octets back to the
+peer. `on_read` gives it back at the read. `on_consume` holds it until
+`nquic_lib:consume/3` releases it. The connection credit goes back at the
+read in both modes.
+""".
+-type stream_credit() :: on_read | on_consume.
+
+-doc """
+Options for `nquic_lib:recv/3`. `stream_credit` defaults to `on_read`.
+A bad key or value is `{error, {opts, {invalid_option, Key}}}`.
+""".
+-type recv_opts() :: #{stream_credit => stream_credit()}.
 
 -doc """
 Options for `close/2`.

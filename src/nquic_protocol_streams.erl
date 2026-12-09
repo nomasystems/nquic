@@ -22,6 +22,7 @@ stream-limit window bookkeeping in `nquic_protocol_streams_lifecycle`.
 -include("nquic_frame.hrl").
 -include("nquic_transport.hrl").
 -export([
+    consume/3,
     handle_reset_stream/5,
     handle_reset_stream_new/2,
     handle_stop_sending/3,
@@ -381,6 +382,30 @@ return_credit(StreamID, Stream, Octets, State) ->
     SS = State1#conn_state.streams_state,
     Streams = maps:put(StreamID, Stream2, SS#conn_streams.streams),
     maybe_send_max_data(State1#conn_state{streams_state = SS#conn_streams{streams = Streams}}).
+
+-doc """
+Release `Octets` of the octets that the application holds on stream
+`StreamID`, and queue MAX_STREAM_DATA when the released credit allows it.
+The connection credit of held octets went back at the read, so this changes
+only the stream limit.
+""".
+-spec consume(nquic:stream_id(), non_neg_integer(), nquic_protocol:state()) ->
+    {ok, nquic_protocol:state()}
+    | {error, stream_not_found | {exceeds_held, non_neg_integer()}}.
+consume(StreamID, Octets, State) ->
+    case maps:find(StreamID, (State#conn_state.streams_state)#conn_streams.streams) of
+        error ->
+            {error, stream_not_found};
+        {ok, #stream_state{recv_held = Held}} when Octets > Held ->
+            {error, {exceeds_held, Held}};
+        {ok, #stream_state{recv_held = Held} = Stream} ->
+            {Stream1, State1} = maybe_send_max_stream_data(
+                Stream#stream_state{recv_held = Held - Octets}, State
+            ),
+            SS = State1#conn_state.streams_state,
+            Streams = maps:put(StreamID, Stream1, SS#conn_streams.streams),
+            {ok, State1#conn_state{streams_state = SS#conn_streams{streams = Streams}}}
+    end.
 
 -doc """
 Mark a stream flow-control-blocked and signal the peer (RFC 9000 §4.1).

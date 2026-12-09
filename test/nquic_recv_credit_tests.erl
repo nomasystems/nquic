@@ -388,3 +388,122 @@ window_of_one_refreshes_on_read_test() ->
         ],
         window_frames(State1)
     ).
+
+hold(StreamID, State) ->
+    {ok, Data, _, State1} = nquic_protocol:read_stream(StreamID, on_consume, State),
+    {byte_size(Data), State1}.
+
+held_read_returns_conn_credit_only_test() ->
+    State0 = arrive(?PEER_BIDI, 0, 4096, false, state(#{conn_window => 6000})),
+    {4096, State1} = hold(?PEER_BIDI, State0),
+    ?assertEqual([#max_data{max_data = 4096 + 6000}], window_frames(State1)),
+    ?assertEqual(4096, (stream(?PEER_BIDI, State1))#stream_state.recv_window).
+
+consume_grants_stream_credit_test() ->
+    State0 = arrive(?PEER_BIDI, 0, ?STREAM_WINDOW, false, state(#{})),
+    {?STREAM_WINDOW, State1} = hold(?PEER_BIDI, State0),
+    ?assertEqual([], window_frames(State1)),
+    {ok, State2} = nquic_protocol:consume_stream(?PEER_BIDI, ?STREAM_WINDOW, State1),
+    ?assertEqual(
+        [#max_stream_data{stream_id = ?PEER_BIDI, max_stream_data = 2 * ?STREAM_WINDOW}],
+        window_frames(State2)
+    ).
+
+consume_below_half_window_grants_nothing_test() ->
+    State0 = arrive(?PEER_BIDI, 0, ?STREAM_WINDOW, false, state(#{})),
+    {?STREAM_WINDOW, State1} = hold(?PEER_BIDI, State0),
+    {ok, State2} = nquic_protocol:consume_stream(?PEER_BIDI, ?STREAM_WINDOW div 2, State1),
+    ?assertEqual([], window_frames(State2)),
+    {ok, State3} = nquic_protocol:consume_stream(?PEER_BIDI, 1, State2),
+    ?assertEqual(
+        [
+            #max_stream_data{
+                stream_id = ?PEER_BIDI,
+                max_stream_data = ?STREAM_WINDOW div 2 + 1 + ?STREAM_WINDOW
+            }
+        ],
+        window_frames(State3)
+    ).
+
+consume_above_held_is_refused_test() ->
+    State0 = arrive(?PEER_BIDI, 0, 2048, false, state(#{})),
+    {2048, State1} = hold(?PEER_BIDI, State0),
+    ?assertEqual(
+        {error, {exceeds_held, 2048}}, nquic_protocol:consume_stream(?PEER_BIDI, 2049, State1)
+    ),
+    {ok, State2} = nquic_protocol:consume_stream(?PEER_BIDI, 2048, State1),
+    ?assertEqual(
+        {error, {exceeds_held, 0}}, nquic_protocol:consume_stream(?PEER_BIDI, 1, State2)
+    ).
+
+consume_unknown_stream_test() ->
+    ?assertEqual(
+        {error, stream_not_found}, nquic_protocol:consume_stream(?PEER_BIDI, 1, state(#{}))
+    ).
+
+consume_after_cleanup_is_stream_not_found_test() ->
+    State0 = arrive(?PEER_UNI, 0, 100, true, state(#{})),
+    {100, State1} = hold(?PEER_UNI, State0),
+    ?assertNot(maps:is_key(?PEER_UNI, streams(State1))),
+    ?assertEqual(
+        {error, stream_not_found}, nquic_protocol:consume_stream(?PEER_UNI, 100, State1)
+    ).
+
+consume_after_fin_sends_no_stream_credit_test() ->
+    State0 = arrive(?PEER_BIDI, 0, ?STREAM_WINDOW, true, state(#{})),
+    {?STREAM_WINDOW, State1} = hold(?PEER_BIDI, State0),
+    {ok, State2} = nquic_protocol:consume_stream(?PEER_BIDI, ?STREAM_WINDOW, clear_frames(State1)),
+    ?assertEqual([], window_frames(State2)).
+
+held_then_reset_returns_unread_conn_credit_test() ->
+    State0 = arrive(
+        ?PEER_BIDI, 0, 2048, false, state(#{conn_window => 8192, stream_window => ?LARGE})
+    ),
+    {2048, State1} = hold(?PEER_BIDI, State0),
+    ?assertEqual([], window_frames(State1)),
+    Reset = #reset_stream{stream_id = ?PEER_BIDI, app_error_code = 1, final_size = 6144},
+    State2 = handle(Reset, State1),
+    ?assertEqual([#max_data{max_data = 6144 + 8192}], window_frames(State2)),
+    {ok, State3} = nquic_protocol:consume_stream(?PEER_BIDI, 2048, clear_frames(State2)),
+    ?assertEqual([], window_frames(State3)).
+
+held_then_stop_sending_returns_unread_conn_credit_test() ->
+    State0 = arrive(
+        ?PEER_BIDI, 0, 2048, false, state(#{conn_window => 6000, stream_window => ?LARGE})
+    ),
+    {2048, State1} = hold(?PEER_BIDI, State0),
+    State2 = arrive(?PEER_BIDI, 2048, 2048, false, State1),
+    ?assertEqual([], window_frames(State2)),
+    {ok, State3} = nquic_protocol:stop_sending(?PEER_BIDI, 7, State2),
+    ?assertEqual([#max_data{max_data = 4096 + 6000}], window_frames(State3)),
+    {ok, State4} = nquic_protocol:consume_stream(?PEER_BIDI, 2048, clear_frames(State3)),
+    ?assertEqual([], window_frames(State4)).
+
+read_after_held_read_returns_own_credit_test() ->
+    Half = ?STREAM_WINDOW div 2,
+    State0 = arrive(?PEER_BIDI, 0, Half, false, state(#{})),
+    {Half, State1} = hold(?PEER_BIDI, State0),
+    State2 = arrive(?PEER_BIDI, Half, Half, false, State1),
+    {ok, _, false, State3} = nquic_protocol:read_stream(?PEER_BIDI, State2),
+    ?assertEqual([], max_stream_data_frames(State3)),
+    ?assertEqual(
+        {error, {exceeds_held, Half}}, nquic_protocol:consume_stream(?PEER_BIDI, Half + 1, State3)
+    ),
+    {ok, State4} = nquic_protocol:consume_stream(?PEER_BIDI, Half, State3),
+    ?assertEqual(
+        [#max_stream_data{stream_id = ?PEER_BIDI, max_stream_data = 2 * ?STREAM_WINDOW}],
+        max_stream_data_frames(State4)
+    ).
+
+stream_data_blocked_while_held_grants_nothing_test() ->
+    State0 = arrive(?PEER_BIDI, 0, ?STREAM_WINDOW, false, state(#{})),
+    {?STREAM_WINDOW, State1} = hold(?PEER_BIDI, State0),
+    Frame = #stream_data_blocked{stream_id = ?PEER_BIDI, limit = ?STREAM_WINDOW},
+    State2 = handle(Frame, clear_frames(State1)),
+    ?assertEqual([], window_frames(State2)),
+    ?assertEqual(?STREAM_WINDOW, (stream(?PEER_BIDI, State2))#stream_state.recv_window).
+
+consume_zero_changes_nothing_test() ->
+    State0 = arrive(?PEER_BIDI, 0, 100, false, state(#{})),
+    {100, State1} = hold(?PEER_BIDI, State0),
+    ?assertEqual({ok, State1}, nquic_protocol:consume_stream(?PEER_BIDI, 0, State1)).

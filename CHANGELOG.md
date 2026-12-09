@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nquic_lib:recv/3` with `#{stream_credit => on_consume}`, and `nquic_lib:consume/3`. The read returns the connection credit at once and holds the stream credit until `consume/3`
 - `nquic_lib:stop_sending/3`: stop reading a stream (RFC 9000 §3.5). Its buffered and later octets give their credit back. A lost STOP_SENDING is sent again
 - `nquic_lib:send_capped/4` and `send_capped_noflush/4`: queue what the windows and the send buffer allow, and return the count. `{stream_writable, StreamId}` follows a partial send
 - `initial_max_data` and `initial_max_stream_data_*` keys in the `transport` submap of `listen/2` and `connect/3` (RFC 9000 §18.2). A bad value gives `{error, {opts, {invalid_option, Key}}}`

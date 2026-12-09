@@ -10,6 +10,9 @@ STOP_SENDING, or given back by RESET_STREAM (`recv_consumed`,
 `data_consumed`). When less than half a window is free past the consumed
 octets, the limit moves to the consumed octets plus one window, capped at
 `?VARINT_MAX`.
+
+The stream limit leaves out the octets that the application read with
+`stream_credit => on_consume` and did not release (`recv_held`).
 """.
 
 -include("nquic_conn.hrl").
@@ -175,7 +178,8 @@ init_stream_limits(StreamState, ConnState, Type) ->
 
 -doc """
 Generate a MAX_STREAM_DATA frame when less than half of `WindowSize` is free
-past the consumed octets of the stream. A stream whose final size is known,
+past the released octets of the stream: the consumed octets minus the octets
+that the application holds (`recv_held`). A stream whose final size is known,
 or that the application stopped, gets no more credit.
 """.
 -spec maybe_update_stream_window(#stream_state{}, non_neg_integer()) ->
@@ -183,8 +187,10 @@ or that the application stopped, gets no more credit.
 maybe_update_stream_window(
     #stream_state{recv_state = recv, recv_stopped = false} = Stream, WindowSize
 ) ->
-    #stream_state{recv_window = MaxData, recv_consumed = Consumed, stream_id = ID} = Stream,
-    case next_limit(MaxData, Consumed, WindowSize) of
+    #stream_state{
+        recv_window = MaxData, recv_consumed = Consumed, recv_held = Held, stream_id = ID
+    } = Stream,
+    case next_limit(MaxData, Consumed - Held, WindowSize) of
         {ok, NewMaxData} ->
             Frame = #max_stream_data{stream_id = ID, max_stream_data = NewMaxData},
             {ok, Stream#stream_state{recv_window = NewMaxData}, Frame};
