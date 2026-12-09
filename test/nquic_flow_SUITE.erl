@@ -19,7 +19,12 @@ all() ->
         read_at_window_edge_releases_sender_test,
         reset_returns_credit_to_other_stream_test,
         stop_sending_returns_credit_test,
-        fresh_stream_parked_at_zero_wakes_on_read_test
+        fresh_stream_parked_at_zero_wakes_on_read_test,
+        held_read_stops_sender_at_stream_window_test,
+        consume_resumes_sender_test,
+        held_stream_keeps_conn_credit_on_read_test,
+        read_after_held_read_returns_own_credit_test,
+        recv_rejects_invalid_option_test
     ].
 
 end_per_suite(_Config) ->
@@ -87,6 +92,7 @@ init_per_suite(Config) ->
 -define(SETTLE_MS, 300).
 -define(DEADLINE_MS, 5000).
 -define(POLL_MS, 10).
+-define(ON_CONSUME, #{stream_credit => on_consume}).
 buffered(Drv, SId) ->
     case maps:find(SId, streams(Drv)) of
         {ok, #stream_state{app_buffer_size = Size}} -> Size;
@@ -96,6 +102,20 @@ buffered(Drv, SId) ->
 bytes_in_flight(Drv) ->
     {ok, #{bytes_in_flight := Bytes}} = nquic_ctx_driver:info(Drv),
     Bytes.
+
+consume_resumes_sender_test(_Config) ->
+    with_pair(#{initial_max_stream_data_bidi_remote => ?WINDOW}, fun(Client, Server) ->
+        {ok, SId} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
+        ?assertEqual(?WINDOW, push(Client, SId, 8 * ?WINDOW)),
+        {ok, SId} = nquic_ctx_driver:accept_stream(Server, ?DEADLINE_MS),
+        ok = wait_until(fun() -> buffered(Server, SId) =:= ?WINDOW end),
+        {ok, Data, nofin} = nquic_ctx_driver:read(Server, SId, ?ON_CONSUME),
+        ?assertEqual(?WINDOW, byte_size(Data)),
+        ok = nquic_ctx_driver:consume(Server, SId, ?WINDOW),
+        ?assertEqual(?WINDOW, push(Client, SId, 8 * ?WINDOW)),
+        ok = wait_until(fun() -> buffered(Server, SId) =:= ?WINDOW end),
+        ?assertEqual(0, push(Client, SId, ?WINDOW))
+    end).
 
 conf_dir() ->
     filename:join(find_project_root(filename:dirname(code:which(?MODULE))), "test/conf").
@@ -122,6 +142,34 @@ find_project_root(Dir) ->
         true -> Dir;
         false -> find_project_root(filename:dirname(Dir))
     end.
+
+held_read_stops_sender_at_stream_window_test(_Config) ->
+    with_pair(#{initial_max_stream_data_bidi_remote => ?WINDOW}, fun(Client, Server) ->
+        {ok, SId} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
+        ?assertEqual(?WINDOW, push(Client, SId, 8 * ?WINDOW)),
+        {ok, SId} = nquic_ctx_driver:accept_stream(Server, ?DEADLINE_MS),
+        ok = wait_until(fun() -> buffered(Server, SId) =:= ?WINDOW end),
+        {ok, Data, nofin} = nquic_ctx_driver:read(Server, SId, ?ON_CONSUME),
+        ?assertEqual(?WINDOW, byte_size(Data)),
+        ?assertEqual(0, push(Client, SId, ?WINDOW)),
+        ?assertEqual(0, buffered(Server, SId))
+    end).
+
+held_stream_keeps_conn_credit_on_read_test(_Config) ->
+    Transport = #{
+        initial_max_data => ?WINDOW + ?WINDOW div 2, initial_max_stream_data_bidi_remote => ?WINDOW
+    },
+    with_pair(Transport, fun(Client, Server) ->
+        {ok, A} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
+        ?assertEqual(?WINDOW, push(Client, A, 2 * ?WINDOW)),
+        {ok, A} = nquic_ctx_driver:accept_stream(Server, ?DEADLINE_MS),
+        ok = wait_until(fun() -> buffered(Server, A) =:= ?WINDOW end),
+        {ok, Data, nofin} = nquic_ctx_driver:read(Server, A, ?ON_CONSUME),
+        ?assertEqual(?WINDOW, byte_size(Data)),
+        B = open_bidi(Client),
+        ?assertEqual(?WINDOW, push(Client, B, 2 * ?WINDOW)),
+        ?assertEqual(0, push(Client, A, ?WINDOW))
+    end).
 
 fresh_stream_parked_at_zero_wakes_on_read_test(_Config) ->
     Transport = #{
@@ -179,6 +227,27 @@ read_at_window_edge_releases_sender_test(_Config) ->
         )
     end).
 
+read_after_held_read_returns_own_credit_test(_Config) ->
+    Half = ?WINDOW div 2,
+    with_pair(#{initial_max_stream_data_bidi_remote => ?WINDOW}, fun(Client, Server) ->
+        {ok, SId} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
+        ?assertEqual(Half, push(Client, SId, Half)),
+        {ok, SId} = nquic_ctx_driver:accept_stream(Server, ?DEADLINE_MS),
+        ok = wait_until(fun() -> buffered(Server, SId) =:= Half end),
+        {ok, Held, nofin} = nquic_ctx_driver:read(Server, SId, ?ON_CONSUME),
+        ?assertEqual(Half, byte_size(Held)),
+        ?assertEqual(Half, push(Client, SId, ?WINDOW)),
+        ok = wait_until(fun() -> buffered(Server, SId) =:= Half end),
+        {ok, Read, nofin} = nquic_ctx_driver:recv(Server, SId, ?DEADLINE_MS),
+        ?assertEqual(Half, byte_size(Read)),
+        ?assertEqual(0, push(Client, SId, ?WINDOW)),
+        ?assertEqual(
+            {error, {exceeds_held, Half}}, nquic_ctx_driver:consume(Server, SId, Half + 1)
+        ),
+        ok = nquic_ctx_driver:consume(Server, SId, Half),
+        ?assertEqual(?WINDOW, push(Client, SId, 2 * ?WINDOW))
+    end).
+
 read_resumes_sender_test(_Config) ->
     with_pair(#{initial_max_stream_data_bidi_remote => ?WINDOW}, fun(Client, Server) ->
         {ok, SId} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
@@ -191,6 +260,22 @@ read_resumes_sender_test(_Config) ->
         ok = wait_until(fun() -> buffered(Server, SId) =:= ?WINDOW end),
         ?assertEqual(0, push(Client, SId, ?WINDOW)),
         ?assertEqual(?WINDOW, buffered(Server, SId))
+    end).
+
+recv_rejects_invalid_option_test(_Config) ->
+    with_pair(#{}, fun(Client, Server) ->
+        {ok, SId} = nquic_ctx_driver:open_stream(Client, #{type => bidi}),
+        ok = nquic_ctx_driver:send(Client, SId, payload(10)),
+        {ok, SId} = nquic_ctx_driver:accept_stream(Server, ?DEADLINE_MS),
+        ?assertEqual(
+            {error, {opts, {invalid_option, stream_credit}}},
+            nquic_ctx_driver:read(Server, SId, #{stream_credit => later})
+        ),
+        ?assertEqual(
+            {error, {opts, {invalid_option, credit}}},
+            nquic_ctx_driver:read(Server, SId, #{credit => on_read})
+        ),
+        ?assertEqual(10, buffered(Server, SId))
     end).
 
 reset_returns_credit_to_other_stream_test(_Config) ->

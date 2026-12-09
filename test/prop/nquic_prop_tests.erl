@@ -446,6 +446,76 @@ credit_streams(#conn_state{streams_state = #conn_streams{streams = Streams}}) ->
 credit_window(Max) ->
     oneof([int(1, 4), int(1, Max)]).
 
+held_apply({hold, Idx}, State, Model) ->
+    case nquic_protocol:read_stream(Idx * 4, on_consume, State) of
+        {ok, Data, _, State1} ->
+            Len = byte_size(Data),
+            Model1 = held_put(Idx, held_of(Idx, Model) + Len, Model),
+            {ok, State1, credit_put(Idx, credit_stream_model(Idx, Model1), Len, Model1)};
+        {error, _} ->
+            {ok, State, Model}
+    end;
+held_apply({consume, Idx, Want}, State, Model) ->
+    Held = held_of(Idx, Model),
+    N =
+        case Want of
+            all -> Held;
+            _ -> Want
+        end,
+    Present = maps:is_key(Idx * 4, credit_streams(State)),
+    case {Present, N =< Held, nquic_protocol:consume_stream(Idx * 4, N, State)} of
+        {false, _, {error, stream_not_found}} ->
+            {ok, State, Model};
+        {true, false, {error, {exceeds_held, Held}}} ->
+            {ok, State, Model};
+        {true, true, {ok, State1}} ->
+            Model1 = held_put(Idx, Held - N, Model),
+            {ok, State1, credit_put(Idx, held_release(credit_stream_model(Idx, Model), N), 0, Model1)};
+        _ ->
+            false
+    end;
+held_apply({Kind, Idx} = Op, State, Model) when Kind =:= reset; Kind =:= stop ->
+    #{phase := Before} = credit_stream_model(Idx, Model),
+    {State1, #{consumed := C} = Model1} = credit_apply(Op, State, Model),
+    #{phase := After} = credit_stream_model(Idx, Model1),
+    case Before =:= open andalso After =/= open of
+        true -> {ok, State1, Model1#{consumed := C - held_of(Idx, Model)}};
+        false -> {ok, State1, Model1}
+    end;
+held_apply(Op, State, Model) ->
+    {State1, Model1} = credit_apply(Op, State, Model),
+    {ok, State1, Model1}.
+
+held_of(Idx, #{held := Held}) ->
+    maps:get(Idx, Held, 0).
+
+held_op() ->
+    oneof([
+        credit_op(),
+        {hold, int(0, 2)},
+        {hold, int(0, 2)},
+        {consume, int(0, 2), oneof([all, int(0, 9000)])}
+    ]).
+
+held_put(Idx, N, #{held := Held} = Model) ->
+    Model#{held := Held#{Idx => N}}.
+
+held_release(#{phase := open, consumed := SC} = SM, N) ->
+    SM#{consumed := SC + N};
+held_release(SM, _N) ->
+    SM.
+
+held_run([], _State, _Model, _ConnWindow, _StreamWindow) ->
+    true;
+held_run([Op | Rest], State, Model, ConnWindow, StreamWindow) ->
+    case held_apply(Op, State, Model) of
+        {ok, State1, Model1} ->
+            credit_ok(State, State1, Model1, ConnWindow, StreamWindow) andalso
+                held_run(Rest, State1, Model1, ConnWindow, StreamWindow);
+        false ->
+            false
+    end.
+
 crypto_fragments() ->
     ?LET(
         Flight,
@@ -996,6 +1066,23 @@ prop_recv_credit_bounded() ->
     ).
 
 -doc """
+Arrivals, reads that give credit back at once, reads that hold the stream
+credit, consumes, resets and stops on three streams. The stream model counts
+the released octets, so the receive credit checks bound the stream limit by the
+released octets plus one window, and the connection limit by the octets read
+in both modes plus one window.
+""".
+prop_stream_credit_held_bounded() ->
+    ?FORALL(
+        {ConnWindow, StreamWindow, Ops},
+        {credit_window(20000), credit_window(8000), list(held_op())},
+        begin
+            Model = #{consumed => 0, streams => #{}, held => #{}},
+            held_run(Ops, credit_state(ConnWindow, StreamWindow), Model, ConnWindow, StreamWindow)
+        end
+    ).
+
+-doc """
 Equal backlogs drained with random limits: after every call, no stream
 has used more than two shares of budget (frame octets) beyond another.
 """.
@@ -1164,6 +1251,9 @@ space_clear_in_flight_op() ->
 
 space_clear_in_flight_prop_test_() ->
     {timeout, 60, ?_assert(triq:check(triq:numtests(300, prop_space_clear_in_flight())))}.
+
+stream_credit_held_bounded_prop_test_() ->
+    {timeout, 60, ?_assert(triq:check(triq:numtests(500, prop_stream_credit_held_bounded())))}.
 
 stream_frame() ->
     ?LET(

@@ -46,6 +46,7 @@ have no listener, and never receive it.
     close/1,
     close/2,
     close_stream/2,
+    consume/3,
     flush/1,
     flush_notimers/1,
     handle_packet/3,
@@ -60,6 +61,7 @@ have no listener, and never receive it.
     open_stream/2,
     path_stats/1,
     recv/2,
+    recv/3,
     recv_and_process/1,
     recv_and_process/2,
     recv_batch/1,
@@ -135,15 +137,52 @@ the read frees half a window, `recv/2` sends the MAX_STREAM_DATA or
 MAX_DATA frame at once. The peer gets no credit for data that the owner
 does not read, so the owner reads every accepted stream to its end, or
 stops it with `stop_sending/3`.
+Use `recv/3` to hold the stream credit until the owner takes the data.
 """.
 -spec recv(nquic:ctx(), nquic:stream_id()) ->
     {ok, binary(), boolean(), nquic:ctx()} | {error, term()}.
 recv(Ctx, StreamId) ->
+    read(Ctx, StreamId, on_read).
+
+-doc """
+Read available data from a stream, as `recv/2` does, with `Opts`.
+
+With `#{stream_credit => on_consume}` the stream flow control credit of
+the octets read stays held until `consume/3` releases it. The peer then
+sends at most one stream window past the octets that the owner released.
+The connection credit of the octets goes back at the read, as with
+`recv/2`. A stream that the owner reads with `on_consume` and never
+consumes stops at one window. A later `recv/2` on the same stream gives
+back the stream credit of its own octets only.
+""".
+-spec recv(nquic:ctx(), nquic:stream_id(), nquic:recv_opts()) ->
+    {ok, binary(), boolean(), nquic:ctx()}
+    | {error, no_data | stream_not_found | nquic_error:error_reason()}.
+recv(Ctx, StreamId, Opts) ->
+    case stream_credit(Opts) of
+        {ok, Credit} -> read(Ctx, StreamId, Credit);
+        {error, _} = Err -> Err
+    end.
+
+-doc """
+Release the stream flow control credit of `Octets` octets that reads with
+`#{stream_credit => on_consume}` hold on `StreamId`. MAX_STREAM_DATA goes
+out at once when less than half of a stream window is free past the
+released octets. An owner that holds half a window or more
+stops the stream until it consumes.
+
+`{error, stream_not_found}` means that nquic removed the stream: the peer
+sends no more data on it, and its held octets need no credit.
+`{error, {exceeds_held, Held}}` means that `Octets` is above the `Held`
+octets of the stream, and nothing changed.
+""".
+-spec consume(nquic:ctx(), nquic:stream_id(), non_neg_integer()) ->
+    {ok, nquic:ctx()} | {error, stream_not_found | {exceeds_held, non_neg_integer()}}.
+consume(Ctx, StreamId, Octets) ->
     State0 = nquic_ctx:state(Ctx),
-    case nquic_protocol:read_stream(StreamId, State0) of
-        {ok, Data, IsFin, State1} ->
-            {ok, Ctx1} = flush_credit(State0, State1, nquic_ctx:set_state(Ctx, State1)),
-            {ok, Data, IsFin, Ctx1};
+    case nquic_protocol:consume_stream(StreamId, Octets, State0) of
+        {ok, State1} ->
+            flush_credit(State0, State1, nquic_ctx:set_state(Ctx, State1));
         {error, _} = Err ->
             Err
     end.
@@ -961,6 +1000,32 @@ flush_credit(
     {ok, Ctx};
 flush_credit(_State0, _State1, Ctx) ->
     flush_ctx(Ctx).
+
+-spec read(nquic:ctx(), nquic:stream_id(), nquic:stream_credit()) ->
+    {ok, binary(), boolean(), nquic:ctx()} | {error, no_data | stream_not_found}.
+read(Ctx, StreamId, Credit) ->
+    State0 = nquic_ctx:state(Ctx),
+    case nquic_protocol:read_stream(StreamId, Credit, State0) of
+        {ok, Data, IsFin, State1} ->
+            {ok, Ctx1} = flush_credit(State0, State1, nquic_ctx:set_state(Ctx, State1)),
+            {ok, Data, IsFin, Ctx1};
+        {error, _} = Err ->
+            Err
+    end.
+
+-spec stream_credit(nquic:recv_opts()) ->
+    {ok, nquic:stream_credit()} | {error, nquic_error:error_reason()}.
+stream_credit(Opts) when map_size(Opts) =:= 0 ->
+    {ok, on_read};
+stream_credit(#{stream_credit := Credit} = Opts) when
+    map_size(Opts) =:= 1, (Credit =:= on_read orelse Credit =:= on_consume)
+->
+    {ok, Credit};
+stream_credit(#{stream_credit := _} = Opts) when map_size(Opts) =:= 1 ->
+    nquic_error:opts({invalid_option, stream_credit});
+stream_credit(Opts) ->
+    [Key | _] = maps:keys(maps:remove(stream_credit, Opts)),
+    nquic_error:opts({invalid_option, Key}).
 
 -spec flush_ctx(nquic:ctx()) -> {ok, nquic:ctx()}.
 flush_ctx(Ctx) ->

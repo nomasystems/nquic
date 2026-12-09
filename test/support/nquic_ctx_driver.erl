@@ -34,6 +34,7 @@
     close_stream/2,
     conn_state/1,
     connect/3,
+    consume/3,
     flush/1,
     info/1,
     initiate_key_update/1,
@@ -41,6 +42,7 @@
     open_stream/2,
     peercert/1,
     peername/1,
+    read/3,
     recv/2,
     recv/3,
     recv_datagram/1,
@@ -119,6 +121,11 @@ close(Drv, Opts) ->
         {error, closed} -> ok
     end.
 
+-doc "Give back held stream credit. Mirrors `nquic_lib:consume/3'.".
+-spec consume(driver(), nquic:stream_id(), non_neg_integer()) -> ok | {error, term()}.
+consume(Drv, StreamId, Octets) ->
+    call(Drv, {consume, StreamId, Octets}).
+
 -doc "Close a stream. Mirrors `nquic:close_stream/2'.".
 -spec close_stream(driver(), nquic:stream_id()) -> ok | {error, term()}.
 close_stream(Drv, StreamId) ->
@@ -178,6 +185,11 @@ peercert(Drv) ->
     {ok, {inet:ip_address(), inet:port_number()}} | {error, term()}.
 peername(Drv) ->
     call(Drv, peername).
+
+-doc "Read a stream once without waiting. Mirrors `nquic_lib:recv/3'.".
+-spec read(driver(), nquic:stream_id(), map()) -> {ok, binary(), fin | nofin} | {error, term()}.
+read(Drv, StreamId, Opts) ->
+    call(Drv, {read, StreamId, Opts}).
 
 -doc "Receive from a stream, blocking forever. Mirrors `nquic:recv/2'.".
 -spec recv(driver(), nquic:stream_id()) -> {ok, binary(), fin | nofin} | {error, term()}.
@@ -490,6 +502,24 @@ handle_call({stop_sending, StreamId, ErrorCode}, From, #st{ctx = Ctx} = St) ->
     case nquic_lib:stop_sending(Ctx, StreamId, ErrorCode) of
         {ok, Ctx1} ->
             reply(From, ok),
+            St#st{ctx = Ctx1};
+        {error, Reason} ->
+            reply(From, {error, Reason}),
+            St
+    end;
+handle_call({consume, StreamId, Octets}, From, #st{ctx = Ctx} = St) ->
+    case nquic_lib:consume(Ctx, StreamId, Octets) of
+        {ok, Ctx1} ->
+            reply(From, ok),
+            St#st{ctx = Ctx1};
+        {error, Reason} ->
+            reply(From, {error, Reason}),
+            St
+    end;
+handle_call({read, StreamId, Opts}, From, #st{ctx = Ctx} = St) ->
+    case nquic_lib:recv(Ctx, StreamId, Opts) of
+        {ok, Data, IsFin, Ctx1} ->
+            reply(From, {ok, Data, fin_atom(IsFin)}),
             St#st{ctx = Ctx1};
         {error, Reason} ->
             reply(From, {error, Reason}),
