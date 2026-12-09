@@ -24,6 +24,7 @@ The caller is responsible for:
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
 -include("nquic_transport.hrl").
+-include("nquic_varint.hrl").
 -export([handle_packet/3, handle_packet/4, handle_packet_notimers/3, handle_packet_notimers/4]).
 -export([
     close_stream/2,
@@ -761,20 +762,24 @@ add_pacer_timer(NextUs, {ok, Packets, State, Actions}) ->
     {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
     | {error, nquic_error:any_reason()}.
 open_send_stream(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
+    Local = nquic_frame_handler:is_locally_initiated(StreamID, Role),
     case nquic_protocol_streams_lifecycle:is_closed_stream(StreamID, State) of
         true ->
             {error, stream_closed};
+        false when Local, StreamID > ?VARINT_MAX ->
+            {error, invalid_stream_id};
+        false when Local ->
+            {error, stream_state_error};
         false ->
-            case peer_stream_unopened(StreamID, Role, SS) of
+            case peer_stream_unopened(StreamID, SS) of
                 true -> {error, stream_state_error};
                 false -> nquic_stream_manager:get_or_create(StreamID, SS#conn_streams.streams, Role)
             end
     end.
 
--spec peer_stream_unopened(nquic:stream_id(), client | server, #conn_streams{}) -> boolean().
-peer_stream_unopened(StreamID, Role, #conn_streams{max_peer_bidi_stream_id = Max}) ->
-    not nquic_frame_handler:is_locally_initiated(StreamID, Role) andalso
-        (Max =:= undefined orelse StreamID > Max).
+-spec peer_stream_unopened(nquic:stream_id(), #conn_streams{}) -> boolean().
+peer_stream_unopened(StreamID, #conn_streams{max_peer_bidi_stream_id = Max}) ->
+    Max =:= undefined orelse StreamID > Max.
 
 -spec pacer_timer_action(integer()) -> {set_timer, pace, pos_integer()}.
 pacer_timer_action(NextUs) ->
@@ -954,14 +959,20 @@ Section 3.5). See `nquic_protocol_streams:stop_sending/3`.
 stop_sending(StreamID, AppErrorCode, State) ->
     nquic_protocol_streams:stop_sending(StreamID, AppErrorCode, State).
 
--doc "Reset a stream with an application error code.".
+-doc """
+Reset the send side of a stream with an application error code (RFC 9000
+Section 3.1). A unidirectional stream that the peer opened has no send
+side and gives `stream_state_error` (RFC 9000 Section 19.4).
+""".
 -spec reset_stream(nquic:stream_id(), non_neg_integer(), state()) ->
-    {ok, state()} | {error, term()}.
+    {ok, state()} | {error, unknown_stream | stream_state_error}.
 reset_stream(StreamID, ErrorCode, State) ->
-    #conn_state{streams_state = SS} = State,
+    #conn_state{role = Role, streams_state = SS} = State,
     #conn_streams{streams = Streams} = SS,
-    case maps:find(StreamID, Streams) of
-        {ok, Stream} ->
+    case {maps:find(StreamID, Streams), nquic_frame_handler:i_can_send(StreamID, Role)} of
+        {{ok, _}, false} ->
+            {error, stream_state_error};
+        {{ok, Stream}, true} ->
             #stream_state{send_state = SendState, send_offset = SendOffset} = Stream,
             case SendState of
                 S when S =:= reset_sent; S =:= reset_recvd; S =:= data_recvd ->
@@ -990,7 +1001,7 @@ reset_stream(StreamID, ErrorCode, State) ->
                     ),
                     {ok, State3}
             end;
-        error ->
+        {error, _} ->
             {error, unknown_stream}
     end.
 
@@ -1085,18 +1096,20 @@ send_stream_capped(StreamID, DataBin, Fin, State) ->
     end.
 
 -doc """
-Find the stream that a send names, or open it.
+Find the stream that a send names, or open the peer stream that it names.
 
 A stream that the local endpoint cannot send on is refused (RFC 9000
-Sections 2.1 and 19.8):
+Sections 2.1, 4.6 and 19.8):
 
-- A unidirectional stream that the peer opened, and a peer stream that
-  the peer has not opened, give `stream_state_error`. A peer stream is
-  open when its ID is at most the highest peer ID received, because the
-  peer opens streams of a type in order.
+- A unidirectional stream that the peer opened, a peer stream that the
+  peer has not opened, and a local stream that `open_stream/2` has not
+  returned give `stream_state_error`. A peer stream is open when its ID
+  is at most the highest peer ID received, because the peer opens
+  streams of a type in order.
+- A local stream ID above `?VARINT_MAX` gives `invalid_stream_id`.
 - A stream that is closed and reclaimed gives `stream_closed`.
 
-Any other stream ID not in the map is opened with
+An open peer stream that is not in the map is opened with
 `nquic_stream_manager:get_or_create/3`.
 """.
 -spec send_lookup(nquic:stream_id(), state()) ->

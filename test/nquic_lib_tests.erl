@@ -952,6 +952,37 @@ reclaimed_peer_stream_send_refused_test() ->
     },
     assert_send_refused(stream_closed, make_ctx_with_state(State), 1).
 
+unopened_local_bidi_stream_send_refused_test() ->
+    assert_send_refused(stream_state_error, make_ctx(), 0).
+
+unopened_local_uni_stream_send_refused_test() ->
+    assert_send_refused(stream_state_error, make_ctx(), 2).
+
+local_stream_beyond_next_send_refused_test() ->
+    {ok, 0, Ctx1} = nquic_lib:open_stream(make_ctx(), #{type => bidi}),
+    assert_send_refused(stream_state_error, Ctx1, 8).
+
+open_stream_after_refused_send_returns_that_id_test() ->
+    Ctx0 = make_ctx(),
+    ?assertEqual({error, stream_state_error}, nquic_lib:send_fin_noflush(Ctx0, 0, <<"abc">>)),
+    {ok, StreamId, Ctx1} = nquic_lib:open_stream(Ctx0, #{type => bidi}),
+    ?assertEqual(0, StreamId),
+    ?assertMatch({ok, 3, _}, nquic_lib:send_capped_noflush(Ctx1, StreamId, <<"abc">>, fin)).
+
+reset_peer_uni_stream_refused_test() ->
+    State0 = make_state(),
+    SS0 = State0#conn_state.streams_state,
+    State = State0#conn_state{
+        streams_state = SS0#conn_streams{
+            streams = #{3 => nquic_stream_statem:new(3, uni)},
+            max_peer_uni_stream_id = 3
+        }
+    },
+    ?assertEqual({error, stream_state_error}, nquic_protocol:reset_stream(3, 7, State)),
+    ?assertEqual(
+        {error, stream_state_error}, nquic_lib:reset_stream(make_ctx_with_state(State), 3, 7)
+    ).
+
 assert_send_refused(Reason, Ctx, StreamId) ->
     ?assertEqual({error, Reason}, nquic_lib:send(Ctx, StreamId, <<"def">>)),
     ?assertEqual({error, Reason}, nquic_lib:send_fin(Ctx, StreamId, <<"def">>)),
