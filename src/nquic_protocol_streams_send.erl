@@ -33,10 +33,10 @@ delegated to `nquic_protocol_streams_lifecycle`.
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
 -export([
+    cap_to_limit/2,
     check_writable_1byte/2,
     clear_blocked/2,
     clear_pending_send/2,
-    cap_to_limit/2,
     drain_pending_sends/2,
     has_pending_send/1,
     is_writable/2,
@@ -51,10 +51,14 @@ delegated to `nquic_protocol_streams_lifecycle`.
     track_peer_stream_id/2
 ]).
 
+-type send_cursor() :: {nquic:stream_id(), non_neg_integer()}.
 -define(MAX_STREAM_FRAME_LENGTH, 16383).
 -define(WRITABLE_BUFFER_DIVISOR, 2).
 
--type send_cursor() :: {nquic:stream_id(), non_neg_integer()}.
+-doc "`Bytes`, at most `Limit`.".
+-spec cap_to_limit(integer(), nquic_protocol:flush_limit()) -> integer().
+cap_to_limit(Bytes, infinity) -> Bytes;
+cap_to_limit(Bytes, Limit) -> min(Bytes, Limit).
 
 -doc """
 Check that at least one byte can be sent on the given stream right now.
@@ -301,11 +305,6 @@ drain_pending_sends(State, Limit) ->
             drain_round_robin(Budget, State)
     end.
 
--doc "`Bytes`, at most `Limit`.".
--spec cap_to_limit(integer(), nquic_protocol:flush_limit()) -> integer().
-cap_to_limit(Bytes, infinity) -> Bytes;
-cap_to_limit(Bytes, Limit) -> min(Bytes, Limit).
-
 -doc """
 Share `Budget` between the pending streams, `PerStream` octets each, in
 stream ID order from `send_cursor`. The cursor names the first stream of
@@ -337,11 +336,6 @@ drain_round_robin(Budget, #conn_state{streams_state = SS} = State) ->
                     drain_round_robin(NewBudget, State2)
             end
     end.
-
--spec turn_order([nquic:stream_id()], nquic:stream_id()) -> [nquic:stream_id()].
-turn_order(Sorted, First) ->
-    {Before, After} = lists:splitwith(fun(ID) -> ID < First end, Sorted),
-    After ++ Before.
 
 -spec drain_streams([nquic:stream_id()], non_neg_integer(), nquic_protocol:state()) ->
     {non_neg_integer(), nquic_protocol:state()}.
@@ -386,45 +380,6 @@ drain_streams_capped([StreamID | Rest], Budget, PerStream, Cursor, State) ->
                 Rest, Budget, PerStream, Cursor, clear_pending_send(StreamID, State)
             )
     end.
-
--doc """
-The streams after one that had `Share` octets left. A budget below that
-share ends the pass: what is left of it does not hold a frame of that
-stream, and the stream keeps its turn.
-""".
--spec rest_of_pass(non_neg_integer(), non_neg_integer(), [nquic:stream_id()]) ->
-    [nquic:stream_id()].
-rest_of_pass(Budget, Share, _Rest) when Budget < Share -> [];
-rest_of_pass(_Budget, _Share, Rest) -> Rest.
-
--spec used_share(nquic:stream_id(), send_cursor()) -> non_neg_integer().
-used_share(StreamID, {StreamID, Used}) -> Used;
-used_share(_StreamID, _Cursor) -> 0.
-
--doc """
-The cursor after `StreamID` drained `Drained` octets and has used `Used`
-of its share. A stream that drained nothing leaves the cursor. A stream
-that the budget stopped before the end of its share starts the next turn.
-""".
--spec next_cursor(
-    nquic:stream_id(),
-    non_neg_integer(),
-    non_neg_integer(),
-    pos_integer(),
-    send_cursor(),
-    nquic_protocol:state()
-) -> send_cursor().
-next_cursor(_StreamID, _Used, 0, _PerStream, Cursor, _State) ->
-    Cursor;
-next_cursor(StreamID, Used, _Drained, PerStream, _Cursor, State) when Used < PerStream ->
-    case
-        maps:is_key(StreamID, (State#conn_state.streams_state)#conn_streams.pending_send_streams)
-    of
-        true -> {StreamID, Used};
-        false -> {StreamID + 1, 0}
-    end;
-next_cursor(StreamID, _Used, _Drained, _PerStream, _Cursor, _State) ->
-    {StreamID + 1, 0}.
 
 -spec emit_lone_fin(
     nquic:stream_id(), non_neg_integer(), #stream_state{}, non_neg_integer(), nquic_protocol:state()
@@ -537,6 +492,31 @@ mark_pending_send(StreamID, #conn_state{streams_state = SS0} = State) ->
             State#conn_state{streams_state = SS0#conn_streams{pending_send_streams = PS}}
     end.
 
+-doc """
+The cursor after `StreamID` drained `Drained` octets and has used `Used`
+of its share. A stream that drained nothing leaves the cursor. A stream
+that the budget stopped before the end of its share starts the next turn.
+""".
+-spec next_cursor(
+    nquic:stream_id(),
+    non_neg_integer(),
+    non_neg_integer(),
+    pos_integer(),
+    send_cursor(),
+    nquic_protocol:state()
+) -> send_cursor().
+next_cursor(_StreamID, _Used, 0, _PerStream, Cursor, _State) ->
+    Cursor;
+next_cursor(StreamID, Used, _Drained, PerStream, _Cursor, State) when Used < PerStream ->
+    case
+        maps:is_key(StreamID, (State#conn_state.streams_state)#conn_streams.pending_send_streams)
+    of
+        true -> {StreamID, Used};
+        false -> {StreamID + 1, 0}
+    end;
+next_cursor(StreamID, _Used, _Drained, _PerStream, _Cursor, _State) ->
+    {StreamID + 1, 0}.
+
 -spec peel_bytes(pos_integer(), [binary(), ...]) -> {iodata(), [binary()]}.
 peel_bytes(N, [Bin | Rest] = FifoBuf) ->
     case byte_size(Bin) of
@@ -567,6 +547,25 @@ put_stream(StreamID, Stream, #conn_state{streams_state = SS0} = State) ->
     Streams = SS0#conn_streams.streams,
     NewSS = SS0#conn_streams{streams = Streams#{StreamID => Stream}},
     State#conn_state{streams_state = NewSS}.
+
+-doc """
+The streams after one that had `Share` octets left. A budget below that
+share ends the pass: what is left of it does not hold a frame of that
+stream, and the stream keeps its turn.
+""".
+-spec rest_of_pass(non_neg_integer(), non_neg_integer(), [nquic:stream_id()]) ->
+    [nquic:stream_id()].
+rest_of_pass(Budget, Share, _Rest) when Budget < Share -> [];
+rest_of_pass(_Budget, _Share, Rest) -> Rest.
+
+-spec scan_blocked_ids(
+    [nquic:stream_id()], [nquic_protocol:event()], nquic_protocol:state()
+) -> {[nquic_protocol:event()], nquic_protocol:state()}.
+scan_blocked_ids([], Acc, State) ->
+    {lists:reverse(Acc), State};
+scan_blocked_ids([StreamID | Rest], Acc, State) ->
+    {Events, State1} = scan_blocked_stream(StreamID, State),
+    scan_blocked_ids(Rest, lists:reverse(Events, Acc), State1).
 
 -spec scan_blocked_stream(nquic:stream_id(), nquic_protocol:state()) ->
     {[nquic_protocol:event()], nquic_protocol:state()}.
@@ -604,15 +603,6 @@ scan_blocked_streams(
     {[], State};
 scan_blocked_streams(#conn_state{streams_state = #conn_streams{blocked_streams = BS}} = State) ->
     scan_blocked_ids(lists:sort(maps:keys(BS)), [], State).
-
--spec scan_blocked_ids(
-    [nquic:stream_id()], [nquic_protocol:event()], nquic_protocol:state()
-) -> {[nquic_protocol:event()], nquic_protocol:state()}.
-scan_blocked_ids([], Acc, State) ->
-    {lists:reverse(Acc), State};
-scan_blocked_ids([StreamID | Rest], Acc, State) ->
-    {Events, State1} = scan_blocked_stream(StreamID, State),
-    scan_blocked_ids(Rest, lists:reverse(Events, Acc), State1).
 
 -spec stream_frame_overhead(nquic:stream_id(), non_neg_integer()) -> pos_integer().
 stream_frame_overhead(StreamID, Offset) ->
@@ -686,3 +676,12 @@ track_peer_stream_id(StreamID, #conn_state{role = Role, streams_state = SS0} = S
                     nquic_protocol_streams_lifecycle:maybe_auto_extend_max_streams(uni, State2)
             end
     end.
+
+-spec turn_order([nquic:stream_id()], nquic:stream_id()) -> [nquic:stream_id()].
+turn_order(Sorted, First) ->
+    {Before, After} = lists:splitwith(fun(ID) -> ID < First end, Sorted),
+    After ++ Before.
+
+-spec used_share(nquic:stream_id(), send_cursor()) -> non_neg_integer().
+used_share(StreamID, {StreamID, Used}) -> Used;
+used_share(_StreamID, _Cursor) -> 0.

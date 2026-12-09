@@ -18,9 +18,14 @@
 
 -define(PEER, #{family => inet, addr => {127, 0, 0, 1}, port => 4433}).
 
-check_with_undefined_module_returns_reject_test() ->
-    ?assertEqual(reject, nquic_zero_rtt:check(undefined, <<"id">>, ?PEER)),
-    ?assertEqual(reject, nquic_zero_rtt:check(undefined, <<>>, ?PEER)).
+check(Identity, Peer) ->
+    case get(?MODULE) of
+        record ->
+            put(?MODULE, {Identity, Peer}),
+            accept;
+        Decision when Decision =:= accept; Decision =:= reject ->
+            Decision
+    end.
 
 check_dispatches_to_module_accept_test() ->
     set_decision(accept),
@@ -49,17 +54,12 @@ check_forwards_identity_and_peer_test() ->
         clear_decision()
     end.
 
-check(Identity, Peer) ->
-    case get(?MODULE) of
-        record ->
-            put(?MODULE, {Identity, Peer}),
-            accept;
-        Decision when Decision =:= accept; Decision =:= reject ->
-            Decision
-    end.
-
-set_decision(Decision) ->
-    put(?MODULE, Decision).
+check_with_undefined_module_returns_reject_test() ->
+    ?assertEqual(reject, nquic_zero_rtt:check(undefined, <<"id">>, ?PEER)),
+    ?assertEqual(reject, nquic_zero_rtt:check(undefined, <<>>, ?PEER)).
 
 clear_decision() ->
     erase(?MODULE).
+
+set_decision(Decision) ->
+    put(?MODULE, Decision).

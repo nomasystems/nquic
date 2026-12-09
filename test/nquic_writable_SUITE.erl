@@ -35,15 +35,15 @@ all() ->
         send_capped_send_buffer_test
     ].
 
+end_per_suite(_Config) ->
+    ssl:stop(),
+    ok.
+
 init_per_suite(Config) ->
     ssl:start(),
     application:ensure_all_started(crypto),
     ok = nquic_test_util:ensure_test_certs(conf_dir()),
     Config.
-
-end_per_suite(_Config) ->
-    ssl:stop(),
-    ok.
 
 is_writable_api_test(_Config) ->
     {ok, Listener} = listen(#{}),
@@ -63,61 +63,44 @@ is_writable_api_test(_Config) ->
     try_ignore(fun() -> gen_server:stop(Listener) end),
     ok.
 
-%%%-------------------------------------------------------------------
-%%% Blocking send / send_fin (backpressure semantics)
-%%%-------------------------------------------------------------------
-
-send_sync_blocks_until_buffer_drains_test(_Config) ->
-    {ok, Listener} = listen(#{}),
-    {ok, Port} = nquic:get_port(Listener),
-    {ClientDrv, ServerDrv, Helper} = establish(Port, Listener),
-
-    {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
-    Payload = binary:copy(<<"q">>, 256 * 1024),
-
-    TestPid = self(),
-    SenderRef = make_ref(),
-    spawn(fun() ->
-        Result = nquic_ctx_driver:send_fin(ClientDrv, SId, Payload),
-        TestPid ! {sender_done, SenderRef, Result}
-    end),
-
-    {ok, SId} = nquic_ctx_driver:accept_stream(ServerDrv, 5000),
-    {ok, Received} = recv_all(ServerDrv, SId, byte_size(Payload), 10000),
-    ?assertEqual(Payload, Received),
-
-    receive
-        {sender_done, SenderRef, ok} -> ok;
-        {sender_done, SenderRef, Other} -> ct:fail({unexpected_send_result, Other})
-    after 5000 -> ct:fail(send_did_not_complete)
-    end,
-
-    teardown(ClientDrv, ServerDrv, Helper),
-    try_ignore(fun() -> gen_server:stop(Listener) end),
-    ok.
-
-send_sync_times_out_when_buffer_stays_full_test(_Config) ->
+%%%-----------------------------------------------------------------------------
+%% BLOCKING SEND / SEND_FIN (BACKPRESSURE SEMANTICS)
+%%%-----------------------------------------------------------------------------
+send4_completes_when_slow_reader_resumes_test(_Config) ->
     TP = #transport_params{
-        initial_max_data = 256,
-        initial_max_stream_data_bidi_local = 256,
-        initial_max_stream_data_bidi_remote = 64,
-        initial_max_stream_data_uni = 256,
+        initial_max_data = 65536,
+        initial_max_stream_data_bidi_local = 65536,
+        initial_max_stream_data_bidi_remote = 32768,
+        initial_max_stream_data_uni = 65536,
         initial_max_streams_bidi = 16,
         initial_max_streams_uni = 16
     },
     {ok, Listener} = listen(#{transport_params => TP}),
     {ok, Port} = nquic:get_port(Listener),
-    ClientDrv = establish_unresponsive_peer(Port, Listener),
+    {ClientDrv, ServerDrv, Helper} = establish(Port, Listener),
 
     {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
-    Payload = binary:copy(<<"x">>, 8 * 1024),
+    Payload = binary:copy(<<"s">>, 256 * 1024),
 
-    %% Peer is unresponsive: no MAX_STREAM_DATA / MAX_DATA credit is
-    %% ever granted, so the send cannot complete and the deadline fires.
-    Result = nquic_ctx_driver:send(ClientDrv, SId, Payload, 200),
-    ?assertEqual({error, {timeout, send}}, Result),
+    TestPid = self(),
+    SenderRef = make_ref(),
+    spawn(fun() ->
+        Result = nquic_ctx_driver:send_fin(ClientDrv, SId, Payload, 30000),
+        TestPid ! {sender_done, SenderRef, Result}
+    end),
 
-    try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
+    {ok, SId} = nquic_ctx_driver:accept_stream(ServerDrv, 5000),
+    timer:sleep(750),
+    {ok, Received} = recv_all(ServerDrv, SId, byte_size(Payload), 30000),
+    ?assertEqual(Payload, Received),
+
+    receive
+        {sender_done, SenderRef, ok} -> ok;
+        {sender_done, SenderRef, Other} -> ct:fail({unexpected_send_result, Other})
+    after 30000 -> ct:fail(send_did_not_complete)
+    end,
+
+    teardown(ClientDrv, ServerDrv, Helper),
     try_ignore(fun() -> gen_server:stop(Listener) end),
     ok.
 
@@ -186,70 +169,122 @@ send4_per_call_timeout_overrides_send_timeout_test(_Config) ->
     try_ignore(fun() -> gen_server:stop(Listener) end),
     ok.
 
-send4_completes_when_slow_reader_resumes_test(_Config) ->
-    TP = #transport_params{
-        initial_max_data = 65536,
-        initial_max_stream_data_bidi_local = 65536,
-        initial_max_stream_data_bidi_remote = 32768,
-        initial_max_stream_data_uni = 65536,
-        initial_max_streams_bidi = 16,
-        initial_max_streams_uni = 16
-    },
-    {ok, Listener} = listen(#{transport_params => TP}),
+send_sync_blocks_until_buffer_drains_test(_Config) ->
+    {ok, Listener} = listen(#{}),
     {ok, Port} = nquic:get_port(Listener),
     {ClientDrv, ServerDrv, Helper} = establish(Port, Listener),
 
     {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
-    Payload = binary:copy(<<"s">>, 256 * 1024),
+    Payload = binary:copy(<<"q">>, 256 * 1024),
 
     TestPid = self(),
     SenderRef = make_ref(),
     spawn(fun() ->
-        Result = nquic_ctx_driver:send_fin(ClientDrv, SId, Payload, 30000),
+        Result = nquic_ctx_driver:send_fin(ClientDrv, SId, Payload),
         TestPid ! {sender_done, SenderRef, Result}
     end),
 
     {ok, SId} = nquic_ctx_driver:accept_stream(ServerDrv, 5000),
-    timer:sleep(750),
-    {ok, Received} = recv_all(ServerDrv, SId, byte_size(Payload), 30000),
+    {ok, Received} = recv_all(ServerDrv, SId, byte_size(Payload), 10000),
     ?assertEqual(Payload, Received),
 
     receive
         {sender_done, SenderRef, ok} -> ok;
         {sender_done, SenderRef, Other} -> ct:fail({unexpected_send_result, Other})
-    after 30000 -> ct:fail(send_did_not_complete)
+    after 5000 -> ct:fail(send_did_not_complete)
     end,
 
     teardown(ClientDrv, ServerDrv, Helper),
     try_ignore(fun() -> gen_server:stop(Listener) end),
     ok.
 
-%%%-------------------------------------------------------------------
-%%% Capped send
-%%%-------------------------------------------------------------------
+send_sync_times_out_when_buffer_stays_full_test(_Config) ->
+    TP = #transport_params{
+        initial_max_data = 256,
+        initial_max_stream_data_bidi_local = 256,
+        initial_max_stream_data_bidi_remote = 64,
+        initial_max_stream_data_uni = 256,
+        initial_max_streams_bidi = 16,
+        initial_max_streams_uni = 16
+    },
+    {ok, Listener} = listen(#{transport_params => TP}),
+    {ok, Port} = nquic:get_port(Listener),
+    ClientDrv = establish_unresponsive_peer(Port, Listener),
 
-send_capped_stream_window_test(_Config) ->
-    capped_window_case(small_window_params(1048576, 4096), nofin).
+    {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
+    Payload = binary:copy(<<"x">>, 8 * 1024),
+
+    Result = nquic_ctx_driver:send(ClientDrv, SId, Payload, 200),
+    ?assertEqual({error, {timeout, send}}, Result),
+
+    try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
+    try_ignore(fun() -> gen_server:stop(Listener) end),
+    ok.
+
+%%%-----------------------------------------------------------------------------
+%% CAPPED SEND
+%%%-----------------------------------------------------------------------------
+await_sender(Ref) ->
+    receive
+        {capped_sent, Ref, Result} -> Result
+    after 10000 -> ct:fail(capped_send_did_not_complete)
+    end.
+
+capped_send_all(Drv, SId, Bin, Fin, Acc) ->
+    case nquic_ctx_driver:send_capped(Drv, SId, Bin, Fin) of
+        {ok, Queued} when Queued =:= byte_size(Bin) ->
+            {ok, lists:reverse([Queued | Acc])};
+        {ok, Queued} ->
+            <<_:Queued/binary, Tail/binary>> = Bin,
+            case nquic_ctx_driver:await_writable(Drv, SId, 5000) of
+                ok -> capped_send_all(Drv, SId, Tail, Fin, [Queued | Acc]);
+                {error, _} = Err -> Err
+            end;
+        {error, _} = Err ->
+            Err
+    end.
+
+capped_window_case(TP, Fin) ->
+    {ok, Listener} = listen(#{transport_params => TP}),
+    {ok, Port} = nquic:get_port(Listener),
+    {ClientDrv, ServerDrv, Helper} = establish(Port, Listener),
+
+    {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
+    Payload = payload(16384),
+    Sender = spawn_capped_sender(ClientDrv, SId, Payload, Fin),
+
+    {ok, SId} = nquic_ctx_driver:accept_stream(ServerDrv, 5000),
+    case Fin of
+        fin ->
+            ?assertEqual({ok, Payload, fin}, recv_to_fin(ServerDrv, SId, 10000));
+        nofin ->
+            ?assertEqual({ok, Payload}, recv_all(ServerDrv, SId, byte_size(Payload), 10000))
+    end,
+    {ok, [First | _]} = await_sender(Sender),
+    ?assertEqual(4096, First),
+
+    teardown(ClientDrv, ServerDrv, Helper),
+    try_ignore(fun() -> gen_server:stop(Listener) end),
+    ok.
+
+payload(Size) ->
+    <<<<(N rem 251)>> || N <- lists:seq(0, Size - 1)>>.
+
+recv_to_fin(Drv, SId, Timeout) ->
+    recv_to_fin(Drv, SId, Timeout, <<>>).
+
+recv_to_fin(Drv, SId, Timeout, Acc) ->
+    case nquic_ctx_driver:recv(Drv, SId, Timeout) of
+        {ok, Bin, nofin} -> recv_to_fin(Drv, SId, Timeout, <<Acc/binary, Bin/binary>>);
+        {ok, Bin, fin} -> {ok, <<Acc/binary, Bin/binary>>, fin};
+        {error, _} = Err -> Err
+    end.
 
 send_capped_conn_window_test(_Config) ->
     capped_window_case(small_window_params(4096, 1048576), nofin).
 
 send_capped_fin_waits_for_last_octet_test(_Config) ->
     capped_window_case(small_window_params(1048576, 4096), fin).
-
-send_capped_zero_queued_waits_for_credit_test(_Config) ->
-    {ok, Listener} = listen(#{transport_params => small_window_params(1048576, 4096)}),
-    {ok, Port} = nquic:get_port(Listener),
-    ClientDrv = establish_unresponsive_peer(Port, Listener),
-
-    {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
-    ?assertEqual({ok, 4096}, nquic_ctx_driver:send_capped(ClientDrv, SId, payload(5000), nofin)),
-    ?assertEqual({ok, 0}, nquic_ctx_driver:send_capped(ClientDrv, SId, payload(100), nofin)),
-    ?assertEqual({error, timeout}, nquic_ctx_driver:await_writable(ClientDrv, SId, 200)),
-
-    try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
-    try_ignore(fun() -> gen_server:stop(Listener) end),
-    ok.
 
 send_capped_send_buffer_test(_Config) ->
     {ok, Listener} = listen(#{}),
@@ -275,26 +310,20 @@ send_capped_send_buffer_test(_Config) ->
     try_ignore(fun() -> gen_server:stop(Listener) end),
     ok.
 
-capped_window_case(TP, Fin) ->
-    {ok, Listener} = listen(#{transport_params => TP}),
+send_capped_stream_window_test(_Config) ->
+    capped_window_case(small_window_params(1048576, 4096), nofin).
+
+send_capped_zero_queued_waits_for_credit_test(_Config) ->
+    {ok, Listener} = listen(#{transport_params => small_window_params(1048576, 4096)}),
     {ok, Port} = nquic:get_port(Listener),
-    {ClientDrv, ServerDrv, Helper} = establish(Port, Listener),
+    ClientDrv = establish_unresponsive_peer(Port, Listener),
 
     {ok, SId} = nquic_ctx_driver:open_stream(ClientDrv, #{type => bidi}),
-    Payload = payload(16384),
-    Sender = spawn_capped_sender(ClientDrv, SId, Payload, Fin),
+    ?assertEqual({ok, 4096}, nquic_ctx_driver:send_capped(ClientDrv, SId, payload(5000), nofin)),
+    ?assertEqual({ok, 0}, nquic_ctx_driver:send_capped(ClientDrv, SId, payload(100), nofin)),
+    ?assertEqual({error, timeout}, nquic_ctx_driver:await_writable(ClientDrv, SId, 200)),
 
-    {ok, SId} = nquic_ctx_driver:accept_stream(ServerDrv, 5000),
-    case Fin of
-        fin ->
-            ?assertEqual({ok, Payload, fin}, recv_to_fin(ServerDrv, SId, 10000));
-        nofin ->
-            ?assertEqual({ok, Payload}, recv_all(ServerDrv, SId, byte_size(Payload), 10000))
-    end,
-    {ok, [First | _]} = await_sender(Sender),
-    ?assertEqual(4096, First),
-
-    teardown(ClientDrv, ServerDrv, Helper),
+    try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
     try_ignore(fun() -> gen_server:stop(Listener) end),
     ok.
 
@@ -308,59 +337,19 @@ small_window_params(ConnWindow, StreamWindow) ->
         initial_max_streams_uni = 16
     }.
 
-payload(Size) ->
-    <<<<(N rem 251)>> || N <- lists:seq(0, Size - 1)>>.
-
 spawn_capped_sender(Drv, SId, Bin, Fin) ->
     Self = self(),
     Ref = make_ref(),
     spawn_link(fun() -> Self ! {capped_sent, Ref, capped_send_all(Drv, SId, Bin, Fin, [])} end),
     Ref.
 
-await_sender(Ref) ->
-    receive
-        {capped_sent, Ref, Result} -> Result
-    after 10000 -> ct:fail(capped_send_did_not_complete)
-    end.
-
-capped_send_all(Drv, SId, Bin, Fin, Acc) ->
-    case nquic_ctx_driver:send_capped(Drv, SId, Bin, Fin) of
-        {ok, Queued} when Queued =:= byte_size(Bin) ->
-            {ok, lists:reverse([Queued | Acc])};
-        {ok, Queued} ->
-            <<_:Queued/binary, Tail/binary>> = Bin,
-            case nquic_ctx_driver:await_writable(Drv, SId, 5000) of
-                ok -> capped_send_all(Drv, SId, Tail, Fin, [Queued | Acc]);
-                {error, _} = Err -> Err
-            end;
-        {error, _} = Err ->
-            Err
-    end.
-
-recv_to_fin(Drv, SId, Timeout) ->
-    recv_to_fin(Drv, SId, Timeout, <<>>).
-
-recv_to_fin(Drv, SId, Timeout, Acc) ->
-    case nquic_ctx_driver:recv(Drv, SId, Timeout) of
-        {ok, Bin, nofin} -> recv_to_fin(Drv, SId, Timeout, <<Acc/binary, Bin/binary>>);
-        {ok, Bin, fin} -> {ok, <<Acc/binary, Bin/binary>>, fin};
-        {error, _} = Err -> Err
-    end.
-
 %%%-----------------------------------------------------------------------------
 %% HELPERS
 %%%-----------------------------------------------------------------------------
-
-listen(Extra) ->
-    ConfDir = conf_dir(),
-    Base = #{
-        tls => #{
-            certfile => filename:join(ConfDir, "server.pem"),
-            keyfile => filename:join(ConfDir, "server.key"),
-            alpn => [<<"h3">>]
-        }
-    },
-    nquic:listen(0, maps:merge(Base, Extra)).
+conf_dir() ->
+    SrcFile = code:which(?MODULE),
+    ProjectRoot = find_project_root(filename:dirname(SrcFile)),
+    filename:join([ProjectRoot, "test", "conf"]).
 
 establish(Port, Listener) ->
     establish(Port, Listener, #{}).
@@ -387,17 +376,13 @@ establish(Port, Listener, ExtraConnOpts) ->
         end,
     {ClientDrv, ServerDrv, Helper}.
 
-teardown(ClientDrv, ServerDrv, Helper) ->
-    try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
-    try_ignore(fun() -> nquic_ctx_driver:close(ServerDrv) end),
-    Helper ! stop,
-    ok.
-
-%% Hand back a client whose peer completed the handshake and then went
-%% unresponsive (owner killed post-accept, conn_state already exported
-%% so nothing services the connection server-side). No flow-control
-%% credit is ever granted: the ctx-model equivalent of the old pid
-%% send-buffer / send_timeout backpressure that timed a send out.
+-doc """
+Hand back a client whose peer completed the handshake and then went
+unresponsive (owner killed post-accept, conn_state already exported
+so nothing services the connection server-side). No flow-control
+credit is ever granted: the ctx-model equivalent of the old pid
+send-buffer / send_timeout backpressure that timed a send out.
+""".
 establish_unresponsive_peer(Port, Listener) ->
     Self = self(),
     _ = spawn(fun() ->
@@ -419,6 +404,23 @@ establish_unresponsive_peer(Port, Listener) ->
     end,
     ClientDrv.
 
+find_project_root(Dir) ->
+    case filelib:is_file(filename:join(Dir, "rebar.config")) of
+        true -> Dir;
+        false -> find_project_root(filename:dirname(Dir))
+    end.
+
+listen(Extra) ->
+    ConfDir = conf_dir(),
+    Base = #{
+        tls => #{
+            certfile => filename:join(ConfDir, "server.pem"),
+            keyfile => filename:join(ConfDir, "server.key"),
+            alpn => [<<"h3">>]
+        }
+    },
+    nquic:listen(0, maps:merge(Base, Extra)).
+
 -spec recv_all(nquic_ctx_driver:driver(), nquic:stream_id(), non_neg_integer(), timeout()) ->
     {ok, binary()} | {error, term()}.
 recv_all(Drv, SId, Total, Timeout) ->
@@ -436,16 +438,11 @@ recv_all(Drv, SId, Total, Timeout, Acc) ->
         {error, _} = Err -> Err
     end.
 
-conf_dir() ->
-    SrcFile = code:which(?MODULE),
-    ProjectRoot = find_project_root(filename:dirname(SrcFile)),
-    filename:join([ProjectRoot, "test", "conf"]).
-
-find_project_root(Dir) ->
-    case filelib:is_file(filename:join(Dir, "rebar.config")) of
-        true -> Dir;
-        false -> find_project_root(filename:dirname(Dir))
-    end.
+teardown(ClientDrv, ServerDrv, Helper) ->
+    try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
+    try_ignore(fun() -> nquic_ctx_driver:close(ServerDrv) end),
+    Helper ! stop,
+    ok.
 
 try_ignore(Fun) ->
     try

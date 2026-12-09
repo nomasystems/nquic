@@ -95,6 +95,28 @@ builders module-qualified; the dependency is one-way.
 %%%-----------------------------------------------------------------------------
 %% PACKET BUILDERS (RFC 9000 17, RFC 9001 5)
 %%%-----------------------------------------------------------------------------
+-spec batch_frames(
+    [nquic_frame:t()], pos_integer(), non_neg_integer(), [nquic_frame:t()], [[nquic_frame:t()]]
+) -> [[nquic_frame:t()]].
+batch_frames([], _Budget, _Used, [], Batches) ->
+    lists:reverse(Batches);
+batch_frames([], _Budget, _Used, Cur, Batches) ->
+    lists:reverse([lists:reverse(Cur) | Batches]);
+batch_frames([F | Rest], Budget, Used, Cur, Batches) ->
+    Size = iolist_size(nquic_frame:encode(F)),
+    case Cur of
+        [] ->
+            batch_frames(Rest, Budget, Size, [F], Batches);
+        _ when Used + Size =< Budget ->
+            batch_frames(Rest, Budget, Used + Size, [F | Cur], Batches);
+        _ ->
+            batch_frames(Rest, Budget, Size, [F], [lists:reverse(Cur) | Batches])
+    end.
+
+-spec batch_frames_by_budget([nquic_frame:t()], pos_integer()) -> [[nquic_frame:t()]].
+batch_frames_by_budget(Frames, Budget) ->
+    batch_frames(Frames, Budget, 0, [], []).
+
 -spec build_app_packet([nquic_frame:t()], nquic_protocol:state()) ->
     {ok, iodata(), nquic_protocol:state()} | {error, term(), nquic_protocol:state()}.
 build_app_packet(Frames, State) ->
@@ -143,6 +165,20 @@ build_app_packet(Frames, State) ->
                     _ = Peer,
                     {ok, MaskedPacket, State1}
             end
+    end.
+
+-spec build_handshake_batches([[nquic_frame:t()]], nquic_protocol:state(), [iodata()]) ->
+    {ok, [iodata()], nquic_protocol:state()}.
+build_handshake_batches([], State, Acc) ->
+    {ok, lists:reverse(Acc), State};
+build_handshake_batches([Batch | Rest], State, Acc) ->
+    case build_handshake_packet(Batch, State) of
+        {ok, <<>>, State1} ->
+            {ok, lists:reverse(Acc), requeue_handshake_frames([Batch | Rest], State1)};
+        {ok, Packet, State1} ->
+            build_handshake_batches(Rest, State1, [Packet | Acc]);
+        {error, _, State1} ->
+            {ok, lists:reverse(Acc), State1}
     end.
 
 -doc """
@@ -245,107 +281,6 @@ build_handshake_packets(Frames, State) ->
     Batches = batch_frames_by_budget(presplit_crypto_frames(Frames, Budget), Budget),
     build_handshake_batches(Batches, State, []).
 
--spec build_handshake_batches([[nquic_frame:t()]], nquic_protocol:state(), [iodata()]) ->
-    {ok, [iodata()], nquic_protocol:state()}.
-build_handshake_batches([], State, Acc) ->
-    {ok, lists:reverse(Acc), State};
-build_handshake_batches([Batch | Rest], State, Acc) ->
-    case build_handshake_packet(Batch, State) of
-        {ok, <<>>, State1} ->
-            {ok, lists:reverse(Acc), requeue_handshake_frames([Batch | Rest], State1)};
-        {ok, Packet, State1} ->
-            build_handshake_batches(Rest, State1, [Packet | Acc]);
-        {error, _, State1} ->
-            {ok, lists:reverse(Acc), State1}
-    end.
-
--spec batch_frames_by_budget([nquic_frame:t()], pos_integer()) -> [[nquic_frame:t()]].
-batch_frames_by_budget(Frames, Budget) ->
-    batch_frames(Frames, Budget, 0, [], []).
-
--spec batch_frames(
-    [nquic_frame:t()], pos_integer(), non_neg_integer(), [nquic_frame:t()], [[nquic_frame:t()]]
-) -> [[nquic_frame:t()]].
-batch_frames([], _Budget, _Used, [], Batches) ->
-    lists:reverse(Batches);
-batch_frames([], _Budget, _Used, Cur, Batches) ->
-    lists:reverse([lists:reverse(Cur) | Batches]);
-batch_frames([F | Rest], Budget, Used, Cur, Batches) ->
-    Size = iolist_size(nquic_frame:encode(F)),
-    case Cur of
-        [] ->
-            batch_frames(Rest, Budget, Size, [F], Batches);
-        _ when Used + Size =< Budget ->
-            batch_frames(Rest, Budget, Used + Size, [F | Cur], Batches);
-        _ ->
-            batch_frames(Rest, Budget, Size, [F], [lists:reverse(Cur) | Batches])
-    end.
-
--spec handshake_payload_budget(nquic_protocol:state()) -> pos_integer().
-handshake_payload_budget(#conn_state{
-    dcid = DCID, scid = SCID, remote_params = RP
-}) ->
-    PeerMax = peer_max_udp_payload_size(RP),
-    Overhead = 1 + 4 + 1 + byte_size(DCID) + 1 + byte_size(SCID) + 2 + 4 + ?AEAD_TAG_SIZE,
-    PeerMax - Overhead.
-
--doc """
-Largest UDP payload this endpoint sends on the path:
-`min(max_payload_size, peer max_udp_payload_size)`, never below 1200
-bytes. This is the maximum datagram size of the congestion controller
-(RFC 9002 §7.2). The peer `max_udp_payload_size` is a receive limit,
-not a path MTU (RFC 9000 §18.2), so it only bounds the value.
-""".
--spec max_datagram_size(nquic_protocol:state()) -> pos_integer().
-max_datagram_size(#conn_state{max_payload_size = Local, remote_params = RP}) ->
-    max(?MIN_UDP_PAYLOAD_SIZE, min(Local, peer_max_udp_payload_size(RP))).
-
--doc """
-Get the `max_ack_delay` of the peer in microseconds. Before the transport
-parameters of the peer arrive, the value is the 25 ms default of
-RFC 9000 §18.2.
-""".
--spec peer_max_ack_delay_us(#transport_params{} | undefined) -> non_neg_integer().
-peer_max_ack_delay_us(#transport_params{max_ack_delay = MaxAckDelayMs}) ->
-    MaxAckDelayMs * 1000;
-peer_max_ack_delay_us(undefined) ->
-    ?DEFAULT_MAX_ACK_DELAY_US.
-
--spec peer_max_udp_payload_size(nquic_transport:params() | undefined) -> pos_integer().
-peer_max_udp_payload_size(#transport_params{max_udp_payload_size = M}) when
-    is_integer(M), M >= ?MIN_UDP_PAYLOAD_SIZE
-->
-    M;
-peer_max_udp_payload_size(_) ->
-    ?MIN_UDP_PAYLOAD_SIZE.
-
--spec presplit_crypto_frames([nquic_frame:t()], pos_integer()) -> [nquic_frame:t()].
-presplit_crypto_frames(Frames, Budget) ->
-    MaxData = max(1, Budget - 8),
-    lists:flatmap(fun(F) -> split_crypto_frame(F, MaxData) end, Frames).
-
--spec requeue_handshake_frames([[nquic_frame:t()]], nquic_protocol:state()) ->
-    nquic_protocol:state().
-requeue_handshake_frames(Batches, #conn_state{flow = Flow} = State) ->
-    Remaining = lists:append(Batches),
-    Pending = Flow#conn_flow.pending_handshake_frames,
-    State#conn_state{
-        flow = Flow#conn_flow{pending_handshake_frames = Pending ++ lists:reverse(Remaining)}
-    }.
-
--spec split_crypto_frame(nquic_frame:t(), pos_integer()) -> [nquic_frame:t()].
-split_crypto_frame(#crypto{offset = Off, data = Data}, MaxData) when byte_size(Data) > MaxData ->
-    split_crypto_data(Off, Data, MaxData, []);
-split_crypto_frame(Frame, _MaxData) ->
-    [Frame].
-
--spec split_crypto_data(non_neg_integer(), binary(), pos_integer(), [#crypto{}]) -> [#crypto{}].
-split_crypto_data(Off, Data, MaxData, Acc) when byte_size(Data) > MaxData ->
-    <<Chunk:MaxData/binary, Rest/binary>> = Data,
-    split_crypto_data(Off + MaxData, Rest, MaxData, [#crypto{offset = Off, data = Chunk} | Acc]);
-split_crypto_data(Off, Data, _MaxData, Acc) ->
-    lists:reverse([#crypto{offset = Off, data = Data} | Acc]).
-
 -doc """
 Build an encrypted Initial-space packet from a list of frames.
 Returns `{ok, iodata(), nquic_protocol:state()}` with the masked packet and the state
@@ -446,6 +381,25 @@ build_initial_packet(Frames, State, RetryToken) ->
             end
     end.
 
+-spec handshake_payload_budget(nquic_protocol:state()) -> pos_integer().
+handshake_payload_budget(#conn_state{
+    dcid = DCID, scid = SCID, remote_params = RP
+}) ->
+    PeerMax = peer_max_udp_payload_size(RP),
+    Overhead = 1 + 4 + 1 + byte_size(DCID) + 1 + byte_size(SCID) + 2 + 4 + ?AEAD_TAG_SIZE,
+    PeerMax - Overhead.
+
+-doc """
+Largest UDP payload this endpoint sends on the path:
+`min(max_payload_size, peer max_udp_payload_size)`, never below 1200
+bytes. This is the maximum datagram size of the congestion controller
+(RFC 9002 §7.2). The peer `max_udp_payload_size` is a receive limit,
+not a path MTU (RFC 9000 §18.2), so it only bounds the value.
+""".
+-spec max_datagram_size(nquic_protocol:state()) -> pos_integer().
+max_datagram_size(#conn_state{max_payload_size = Local, remote_params = RP}) ->
+    max(?MIN_UDP_PAYLOAD_SIZE, min(Local, peer_max_udp_payload_size(RP))).
+
 -spec maybe_discard_initial_on_client_handshake_sent(
     client | server, nquic_protocol:state()
 ) -> nquic_protocol:state().
@@ -456,6 +410,52 @@ maybe_discard_initial_on_client_handshake_sent(client, State) ->
     end;
 maybe_discard_initial_on_client_handshake_sent(server, State) ->
     State.
+
+-doc """
+Get the `max_ack_delay` of the peer in microseconds. Before the transport
+parameters of the peer arrive, the value is the 25 ms default of
+RFC 9000 §18.2.
+""".
+-spec peer_max_ack_delay_us(#transport_params{} | undefined) -> non_neg_integer().
+peer_max_ack_delay_us(#transport_params{max_ack_delay = MaxAckDelayMs}) ->
+    MaxAckDelayMs * 1000;
+peer_max_ack_delay_us(undefined) ->
+    ?DEFAULT_MAX_ACK_DELAY_US.
+
+-spec peer_max_udp_payload_size(nquic_transport:params() | undefined) -> pos_integer().
+peer_max_udp_payload_size(#transport_params{max_udp_payload_size = M}) when
+    is_integer(M), M >= ?MIN_UDP_PAYLOAD_SIZE
+->
+    M;
+peer_max_udp_payload_size(_) ->
+    ?MIN_UDP_PAYLOAD_SIZE.
+
+-spec presplit_crypto_frames([nquic_frame:t()], pos_integer()) -> [nquic_frame:t()].
+presplit_crypto_frames(Frames, Budget) ->
+    MaxData = max(1, Budget - 8),
+    lists:flatmap(fun(F) -> split_crypto_frame(F, MaxData) end, Frames).
+
+-spec requeue_handshake_frames([[nquic_frame:t()]], nquic_protocol:state()) ->
+    nquic_protocol:state().
+requeue_handshake_frames(Batches, #conn_state{flow = Flow} = State) ->
+    Remaining = lists:append(Batches),
+    Pending = Flow#conn_flow.pending_handshake_frames,
+    State#conn_state{
+        flow = Flow#conn_flow{pending_handshake_frames = Pending ++ lists:reverse(Remaining)}
+    }.
+
+-spec split_crypto_data(non_neg_integer(), binary(), pos_integer(), [#crypto{}]) -> [#crypto{}].
+split_crypto_data(Off, Data, MaxData, Acc) when byte_size(Data) > MaxData ->
+    <<Chunk:MaxData/binary, Rest/binary>> = Data,
+    split_crypto_data(Off + MaxData, Rest, MaxData, [#crypto{offset = Off, data = Chunk} | Acc]);
+split_crypto_data(Off, Data, _MaxData, Acc) ->
+    lists:reverse([#crypto{offset = Off, data = Data} | Acc]).
+
+-spec split_crypto_frame(nquic_frame:t(), pos_integer()) -> [nquic_frame:t()].
+split_crypto_frame(#crypto{offset = Off, data = Data}, MaxData) when byte_size(Data) > MaxData ->
+    split_crypto_data(Off, Data, MaxData, []);
+split_crypto_frame(Frame, _MaxData) ->
+    [Frame].
 
 %%%-----------------------------------------------------------------------------
 %% MTU-AWARE PACKET BUILDING (1-RTT BATCHED SEND)
@@ -1019,6 +1019,13 @@ pad_bin() ->
 %%%-----------------------------------------------------------------------------
 %% LOSS DETECTION / RETRANSMISSION (RFC 9002 6 2)
 %%%-----------------------------------------------------------------------------
+-spec fallback_probe_space(initial | handshake, nquic_keys:key_map()) -> initial | handshake.
+fallback_probe_space(Phase, Keys) ->
+    case maps:is_key(handshake, Keys) of
+        true -> handshake;
+        false -> Phase
+    end.
+
 -doc """
 Service the loss detection timer before the handshake completes
 (RFC 9002 Appendix A.10). A pending loss time runs
@@ -1065,13 +1072,6 @@ has_data_frame([_ | Rest]) -> has_data_frame(Rest).
 has_new_app_data(#conn_flow{pending_app_pre_encoded = [_ | _]}) -> true;
 has_new_app_data(#conn_flow{pending_app_frames = Frames}) -> has_data_frame(Frames).
 
--spec fallback_probe_space(initial | handshake, nquic_keys:key_map()) -> initial | handshake.
-fallback_probe_space(Phase, Keys) ->
-    case maps:is_key(handshake, Keys) of
-        true -> handshake;
-        false -> Phase
-    end.
-
 -spec merge_crypto_frames([nquic_frame:t()]) -> [#crypto{}].
 merge_crypto_frames(Frames) ->
     merge_sorted_crypto(lists:keysort(#crypto.offset, [F || #crypto{} = F <- Frames]), []).
@@ -1093,6 +1093,24 @@ merge_sorted_crypto(
     merge_sorted_crypto(Rest, [Prev#crypto{data = <<PrevData/binary, Tail/binary>>} | Acc]);
 merge_sorted_crypto([Frame | Rest], Acc) ->
     merge_sorted_crypto(Rest, [Frame | Acc]).
+
+-doc """
+Queue the content of a 1-RTT PTO probe (RFC 9002 §6.2.4). Queued STREAM
+or DATAGRAM data is new data, and the probe carries it. Otherwise the
+frames of the oldest ack-eliciting packet in flight that still carries
+retransmittable data are queued again, as `handle_lost_frames/3` does.
+When no packet in flight carries such data, the probe is a PING.
+""".
+-spec queue_app_probe(nquic_protocol:state()) -> nquic_protocol:state().
+queue_app_probe(#conn_state{flow = Flow, loss_state = LS} = State) ->
+    case has_new_app_data(Flow) of
+        true ->
+            State;
+        false ->
+            queue_oldest_unacked(
+                nquic_loss:get_ack_eliciting_frames_by_packet(LS, application), State
+            )
+    end.
 
 -doc """
 Count a handshake PTO and queue its probes (RFC 9002 §6.2.4).
@@ -1122,24 +1140,6 @@ queue_handshake_probes(
         {InitialFrames, HandshakeFrames} ->
             State2 = queue_space_probe(initial, InitialFrames, State1),
             queue_space_probe(handshake, HandshakeFrames, State2)
-    end.
-
--doc """
-Queue the content of a 1-RTT PTO probe (RFC 9002 §6.2.4). Queued STREAM
-or DATAGRAM data is new data, and the probe carries it. Otherwise the
-frames of the oldest ack-eliciting packet in flight that still carries
-retransmittable data are queued again, as `handle_lost_frames/3` does.
-When no packet in flight carries such data, the probe is a PING.
-""".
--spec queue_app_probe(nquic_protocol:state()) -> nquic_protocol:state().
-queue_app_probe(#conn_state{flow = Flow, loss_state = LS} = State) ->
-    case has_new_app_data(Flow) of
-        true ->
-            State;
-        false ->
-            queue_oldest_unacked(
-                nquic_loss:get_ack_eliciting_frames_by_packet(LS, application), State
-            )
     end.
 
 -spec queue_oldest_unacked([[nquic_frame:t()]], nquic_protocol:state()) ->

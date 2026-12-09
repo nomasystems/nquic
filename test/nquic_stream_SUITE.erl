@@ -12,14 +12,73 @@
 
 all() -> [stream_send_test].
 
+end_per_suite(_Config) ->
+    ssl:stop(),
+    ok.
+
+find_share_entry(<<Group:16, KLen:16, Key:KLen/binary, Rest/binary>>) ->
+    case Group of
+        16#001d -> Key;
+        _ -> find_share_entry(Rest)
+    end;
+find_share_entry(<<>>) ->
+    throw(share_not_found).
+
+find_share_in_ext(<<>>) ->
+    throw(share_not_found);
+find_share_in_ext(<<Type:16, Len:16, Val:Len/binary, Rest/binary>>) ->
+    case Type of
+        16#0033 ->
+            <<_VecLen:16, Shares/binary>> = Val,
+            find_share_entry(Shares);
+        _ ->
+            find_share_in_ext(Rest)
+    end.
+
 init_per_suite(Config) ->
     ssl:start(),
     application:ensure_all_started(crypto),
     Config.
 
-end_per_suite(_Config) ->
-    ssl:stop(),
-    ok.
+make_server_hello(PubKey) ->
+    LegacyVer = <<3, 3>>,
+    Random = crypto:strong_rand_bytes(32),
+    CipherSuite = <<19, 1>>,
+    CompMethod = 0,
+    ExtVer = <<0, 43, 0, 2, 3, 4>>,
+    KeyShareData = <<0, 29, 0, 32, PubKey/binary>>,
+    ExtKeyShare = <<0, 51, (byte_size(KeyShareData)):16, KeyShareData/binary>>,
+    Extensions = <<ExtVer/binary, ExtKeyShare/binary>>,
+    Body =
+        <<LegacyVer/binary, Random/binary, 32, (binary:copy(<<0>>, 32))/binary, CipherSuite/binary,
+            CompMethod, (byte_size(Extensions)):16, Extensions/binary>>,
+    Header = <<2, (byte_size(Body)):24>>,
+    <<Header/binary, Body/binary>>.
+
+parse_client_hello_share(ClientHello) ->
+    <<1, _Len:24, _Ver:2/binary, _Random:32/binary, Rest1/binary>> = ClientHello,
+    {_, Rest2} = parse_vec8(Rest1),
+    {_, Rest3} = parse_vec16(Rest2),
+    {_, Rest4} = parse_vec8(Rest3),
+    <<ExtLen:16, ExtData:ExtLen/binary>> = Rest4,
+    find_share_in_ext(ExtData).
+
+parse_vec16(<<Len:16, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
+
+parse_vec8(<<Len:8, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
+
+recv_with_retry(_Socket, 0) ->
+    {error, timeout};
+recv_with_retry(Socket, Retries) ->
+    case nquic_socket:recv_now(Socket) of
+        {ok, Result} ->
+            {ok, Result};
+        {select, _} ->
+            timer:sleep(100),
+            recv_with_retry(Socket, Retries - 1);
+        Error ->
+            Error
+    end.
 
 stream_send_test(_Config) ->
     {ok, ServerSock} = nquic_socket:open(#{}),
@@ -146,61 +205,3 @@ stream_send_test(_Config) ->
 
     _ = nquic_socket:close(ServerSock),
     ok.
-
-recv_with_retry(_Socket, 0) ->
-    {error, timeout};
-recv_with_retry(Socket, Retries) ->
-    case nquic_socket:recv_now(Socket) of
-        {ok, Result} ->
-            {ok, Result};
-        {select, _} ->
-            timer:sleep(100),
-            recv_with_retry(Socket, Retries - 1);
-        Error ->
-            Error
-    end.
-
-parse_client_hello_share(ClientHello) ->
-    <<1, _Len:24, _Ver:2/binary, _Random:32/binary, Rest1/binary>> = ClientHello,
-    {_, Rest2} = parse_vec8(Rest1),
-    {_, Rest3} = parse_vec16(Rest2),
-    {_, Rest4} = parse_vec8(Rest3),
-    <<ExtLen:16, ExtData:ExtLen/binary>> = Rest4,
-    find_share_in_ext(ExtData).
-
-find_share_in_ext(<<>>) ->
-    throw(share_not_found);
-find_share_in_ext(<<Type:16, Len:16, Val:Len/binary, Rest/binary>>) ->
-    case Type of
-        16#0033 ->
-            <<_VecLen:16, Shares/binary>> = Val,
-            find_share_entry(Shares);
-        _ ->
-            find_share_in_ext(Rest)
-    end.
-
-find_share_entry(<<Group:16, KLen:16, Key:KLen/binary, Rest/binary>>) ->
-    case Group of
-        16#001d -> Key;
-        _ -> find_share_entry(Rest)
-    end;
-find_share_entry(<<>>) ->
-    throw(share_not_found).
-
-parse_vec8(<<Len:8, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
-parse_vec16(<<Len:16, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
-
-make_server_hello(PubKey) ->
-    LegacyVer = <<3, 3>>,
-    Random = crypto:strong_rand_bytes(32),
-    CipherSuite = <<19, 1>>,
-    CompMethod = 0,
-    ExtVer = <<0, 43, 0, 2, 3, 4>>,
-    KeyShareData = <<0, 29, 0, 32, PubKey/binary>>,
-    ExtKeyShare = <<0, 51, (byte_size(KeyShareData)):16, KeyShareData/binary>>,
-    Extensions = <<ExtVer/binary, ExtKeyShare/binary>>,
-    Body =
-        <<LegacyVer/binary, Random/binary, 32, (binary:copy(<<0>>, 32))/binary, CipherSuite/binary,
-            CompMethod, (byte_size(Extensions)):16, Extensions/binary>>,
-    Header = <<2, (byte_size(Body)):24>>,
-    <<Header/binary, Body/binary>>.

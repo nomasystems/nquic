@@ -105,13 +105,6 @@ maybe_update_conn_window(ConnState, WindowSize) ->
             false
     end.
 
--doc "Count `Octets` more as consumed by the application on the connection.".
--spec on_data_consumed(#conn_state{}, non_neg_integer()) -> #conn_state{}.
-on_data_consumed(#conn_state{flow = Flow} = ConnState, Octets) ->
-    ConnState#conn_state{
-        flow = Flow#conn_flow{data_consumed = Flow#conn_flow.data_consumed + Octets}
-    }.
-
 -spec next_limit(non_neg_integer(), non_neg_integer(), non_neg_integer()) ->
     {ok, non_neg_integer()} | false.
 next_limit(Limit, Consumed, WindowSize) when
@@ -123,6 +116,13 @@ next_limit(Limit, Consumed, WindowSize) when
     end;
 next_limit(_Limit, _Consumed, _WindowSize) ->
     false.
+
+-doc "Count `Octets` more as consumed by the application on the connection.".
+-spec on_data_consumed(#conn_state{}, non_neg_integer()) -> #conn_state{}.
+on_data_consumed(#conn_state{flow = Flow} = ConnState, Octets) ->
+    ConnState#conn_state{
+        flow = Flow#conn_flow{data_consumed = Flow#conn_flow.data_consumed + Octets}
+    }.
 
 %%%-----------------------------------------------------------------------------
 %% STREAM FLOW CONTROL
@@ -172,26 +172,6 @@ init_stream_limits(StreamState, ConnState, Type) ->
         send_max_data = SendMax,
         recv_window = stream_recv_window(StreamState#stream_state.stream_id, ConnState)
     }.
-
--doc """
-Receive window that the local transport parameters give the stream
-`StreamID`: `initial_max_stream_data_bidi_local` for a bidirectional
-stream that this endpoint opened, `initial_max_stream_data_bidi_remote`
-for one that the peer opened, `initial_max_stream_data_uni` for a
-unidirectional stream.
-""".
--spec stream_recv_window(nquic:stream_id(), #conn_state{}) -> non_neg_integer().
-stream_recv_window(StreamID, #conn_state{local_params = Local, role = Role}) ->
-    case
-        {
-            nquic_stream_manager:type(StreamID),
-            nquic_frame_handler:is_locally_initiated(StreamID, Role)
-        }
-    of
-        {bidi, true} -> Local#transport_params.initial_max_stream_data_bidi_local;
-        {bidi, false} -> Local#transport_params.initial_max_stream_data_bidi_remote;
-        {uni, _} -> Local#transport_params.initial_max_stream_data_uni
-    end.
 
 -doc """
 Generate a MAX_STREAM_DATA frame when less than half of `WindowSize` is free
@@ -266,3 +246,23 @@ on_stream_data_sent(ConnState, StreamID, Length) ->
     NewFlow = Flow#conn_flow{data_sent = Sent + Length},
     NewSS = SS#conn_streams{streams = Streams1},
     ConnState#conn_state{flow = NewFlow, streams_state = NewSS}.
+
+-doc """
+Receive window that the local transport parameters give the stream
+`StreamID`: `initial_max_stream_data_bidi_local` for a bidirectional
+stream that this endpoint opened, `initial_max_stream_data_bidi_remote`
+for one that the peer opened, `initial_max_stream_data_uni` for a
+unidirectional stream.
+""".
+-spec stream_recv_window(nquic:stream_id(), #conn_state{}) -> non_neg_integer().
+stream_recv_window(StreamID, #conn_state{local_params = Local, role = Role}) ->
+    case
+        {
+            nquic_stream_manager:type(StreamID),
+            nquic_frame_handler:is_locally_initiated(StreamID, Role)
+        }
+    of
+        {bidi, true} -> Local#transport_params.initial_max_stream_data_bidi_local;
+        {bidi, false} -> Local#transport_params.initial_max_stream_data_bidi_remote;
+        {uni, _} -> Local#transport_params.initial_max_stream_data_uni
+    end.

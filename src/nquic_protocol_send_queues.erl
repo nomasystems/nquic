@@ -38,6 +38,26 @@ protocol family whenever a control or stream frame is produced.
 %%%-----------------------------------------------------------------------------
 %% PER-ENCRYPTION-LEVEL FRAME QUEUES
 %%%-----------------------------------------------------------------------------
+-spec build_app_one(
+    [nquic_protocol_send:pre_encoded(), ...], integer(), nquic_protocol:state()
+) ->
+    {ok, [iodata()], nquic_protocol:state()} | {ok, nquic_protocol:state()}.
+build_app_one(PreEncoded, Time, State) ->
+    Result =
+        case (State#conn_state.crypto)#conn_crypto.app_send_keys of
+            undefined ->
+                build_app_or_zero_rtt(PreEncoded, Time, State);
+            _ ->
+                Ctx = nquic_protocol_send:make_app_send_ctx(State, Time),
+                nquic_protocol_send:build_app_packet_pre_ctx(PreEncoded, Ctx, State)
+        end,
+    case Result of
+        {ok, Packet, State1} ->
+            {ok, [Packet], State1};
+        {error, _, State1} ->
+            {ok, State1}
+    end.
+
 -spec build_app_or_zero_rtt(
     [nquic_protocol_send:pre_encoded()], integer(), nquic_protocol:state()
 ) ->
@@ -54,6 +74,41 @@ build_app_or_zero_rtt(PreEncoded, Time, State) ->
         _ ->
             nquic_protocol_send:build_app_packet_pre(PreEncoded, Time, State)
     end.
+
+-doc """
+Keep the ack-eliciting packets of one flush inside the congestion window
+(RFC 9002 §7). The frames are packed as the packet builders pack them,
+and each packet costs its payload plus `packet_overhead/1`. ACK-only
+packets always leave. After the first packet that does not fit, the
+ack-eliciting frames stay queued in order. One packet can exceed the
+window when `cwnd_exempt` is set by a PTO (RFC 9002 §6.2.4) or on entry
+to recovery (RFC 9002 §7.3.2). Every 1-RTT flush clears the flag. The
+packing is skipped when the flush fits at one packet per frame.
+`Limit` caps the room below the window.
+""".
+-spec cwnd_gate(
+    [nquic_protocol_send:pre_encoded()],
+    pos_integer(),
+    nquic_protocol:flush_limit(),
+    nquic_protocol:state()
+) ->
+    {[nquic_protocol_send:pre_encoded()], nquic_protocol:state()}.
+cwnd_gate(PreEncoded, _Budget, _Limit, #conn_state{loss_state = undefined} = State) ->
+    {PreEncoded, State};
+cwnd_gate(PreEncoded, Budget, Limit, #conn_state{loss_state = LS, flow = Flow} = State) ->
+    Room = nquic_protocol_streams_send:cap_to_limit(
+        nquic_loss:get_cwnd(LS) - nquic_loss:get_bytes_in_flight(LS), Limit
+    ),
+    Overhead = nquic_protocol_send:packet_overhead(State),
+    {Send, Deferred} =
+        case worst_case_bytes(PreEncoded, Overhead, 0) =< Room of
+            true ->
+                {PreEncoded, []};
+            false ->
+                gate_packets(PreEncoded, Budget, Overhead, Room, Flow#conn_flow.cwnd_exempt, [])
+        end,
+    {Send,
+        requeue_deferred(Deferred, State#conn_state{flow = Flow#conn_flow{cwnd_exempt = false}})}.
 
 -doc """
 Let the next flush send one packet over the congestion window when the
@@ -143,34 +198,6 @@ flush_app_control(State0) ->
             flush_app_many(PreEncoded, Budget, Time, infinity, FlushState)
     end.
 
--spec has_app_frames(nquic_protocol:state()) -> boolean().
-has_app_frames(#conn_state{
-    flow = #conn_flow{pending_app_frames = [], pending_app_pre_encoded = []},
-    streams_state = #conn_streams{pending_send_streams = PS}
-}) ->
-    map_size(PS) > 0;
-has_app_frames(_State) ->
-    true.
-
--spec is_control_frame(nquic_frame:t()) -> boolean().
-is_control_frame(Frame) ->
-    not is_paced_frame(Frame).
-
--spec is_paced_frame(nquic_frame:t()) -> boolean().
-is_paced_frame(#stream{}) -> true;
-is_paced_frame(#datagram{}) -> true;
-is_paced_frame(_) -> false.
-
--spec pre_encode([nquic_frame:t()]) -> [nquic_protocol_send:pre_encoded()].
-pre_encode(Frames) ->
-    [
-        begin
-            Enc = nquic_frame:encode(F),
-            {iolist_size(Enc), Enc, F}
-        end
-     || F <- Frames
-    ].
-
 -spec flush_app_many(
     [nquic_protocol_send:pre_encoded()],
     pos_integer(),
@@ -212,123 +239,6 @@ flush_app_one(PreEncoded0, Time, State0) ->
             build_app_one(PreEncoded, Time, State)
     end.
 
--spec build_app_one(
-    [nquic_protocol_send:pre_encoded(), ...], integer(), nquic_protocol:state()
-) ->
-    {ok, [iodata()], nquic_protocol:state()} | {ok, nquic_protocol:state()}.
-build_app_one(PreEncoded, Time, State) ->
-    Result =
-        case (State#conn_state.crypto)#conn_crypto.app_send_keys of
-            undefined ->
-                build_app_or_zero_rtt(PreEncoded, Time, State);
-            _ ->
-                Ctx = nquic_protocol_send:make_app_send_ctx(State, Time),
-                nquic_protocol_send:build_app_packet_pre_ctx(PreEncoded, Ctx, State)
-        end,
-    case Result of
-        {ok, Packet, State1} ->
-            {ok, [Packet], State1};
-        {error, _, State1} ->
-            {ok, State1}
-    end.
-
--doc """
-Keep the ack-eliciting packets of one flush inside the congestion window
-(RFC 9002 §7). The frames are packed as the packet builders pack them,
-and each packet costs its payload plus `packet_overhead/1`. ACK-only
-packets always leave. After the first packet that does not fit, the
-ack-eliciting frames stay queued in order. One packet can exceed the
-window when `cwnd_exempt` is set by a PTO (RFC 9002 §6.2.4) or on entry
-to recovery (RFC 9002 §7.3.2). Every 1-RTT flush clears the flag. The
-packing is skipped when the flush fits at one packet per frame.
-`Limit` caps the room below the window.
-""".
--spec cwnd_gate(
-    [nquic_protocol_send:pre_encoded()],
-    pos_integer(),
-    nquic_protocol:flush_limit(),
-    nquic_protocol:state()
-) ->
-    {[nquic_protocol_send:pre_encoded()], nquic_protocol:state()}.
-cwnd_gate(PreEncoded, _Budget, _Limit, #conn_state{loss_state = undefined} = State) ->
-    {PreEncoded, State};
-cwnd_gate(PreEncoded, Budget, Limit, #conn_state{loss_state = LS, flow = Flow} = State) ->
-    Room = nquic_protocol_streams_send:cap_to_limit(
-        nquic_loss:get_cwnd(LS) - nquic_loss:get_bytes_in_flight(LS), Limit
-    ),
-    Overhead = nquic_protocol_send:packet_overhead(State),
-    {Send, Deferred} =
-        case worst_case_bytes(PreEncoded, Overhead, 0) =< Room of
-            true ->
-                {PreEncoded, []};
-            false ->
-                gate_packets(PreEncoded, Budget, Overhead, Room, Flow#conn_flow.cwnd_exempt, [])
-        end,
-    {Send,
-        requeue_deferred(Deferred, State#conn_state{flow = Flow#conn_flow{cwnd_exempt = false}})}.
-
--spec worst_case_bytes([nquic_protocol_send:pre_encoded()], pos_integer(), non_neg_integer()) ->
-    non_neg_integer().
-worst_case_bytes([], _Overhead, Acc) ->
-    Acc;
-worst_case_bytes([{Size, _, _} | Rest], Overhead, Acc) ->
-    worst_case_bytes(Rest, Overhead, Acc + Size + Overhead).
-
--spec gate_packets(
-    [nquic_protocol_send:pre_encoded()],
-    pos_integer(),
-    pos_integer(),
-    integer(),
-    boolean(),
-    [[nquic_protocol_send:pre_encoded()]]
-) -> {[nquic_protocol_send:pre_encoded()], [nquic_protocol_send:pre_encoded()]}.
-gate_packets([], _Budget, _Overhead, _Room, _Exempt, Acc) ->
-    {lists:append(lists:reverse(Acc)), []};
-gate_packets(PreEncoded, Budget, Overhead, Room, Exempt, Acc) ->
-    {Packet, Rest} = nquic_protocol_send:take_frames_for_mtu_pre(PreEncoded, Budget),
-    Size = Overhead + lists:sum([S || {S, _, _} <- Packet]),
-    case {lists:all(fun is_not_ack_eliciting/1, Packet), Size =< Room, Exempt} of
-        {true, _, _} ->
-            gate_packets(Rest, Budget, Overhead, Room, Exempt, [Packet | Acc]);
-        {false, true, _} ->
-            gate_packets(Rest, Budget, Overhead, Room - Size, Exempt, [Packet | Acc]);
-        {false, false, true} ->
-            gate_packets(Rest, Budget, Overhead, Room - Size, false, [Packet | Acc]);
-        {false, false, false} ->
-            {NotEliciting, Held} = lists:partition(fun is_not_ack_eliciting/1, Packet ++ Rest),
-            {lists:append(lists:reverse(Acc)) ++ NotEliciting, Held}
-    end.
-
--spec is_not_ack_eliciting(nquic_protocol_send:pre_encoded()) -> boolean().
-is_not_ack_eliciting({_, _, #ack{}}) -> true;
-is_not_ack_eliciting({_, _, #padding{}}) -> true;
-is_not_ack_eliciting({_, _, #connection_close{}}) -> true;
-is_not_ack_eliciting(_) -> false.
-
--spec is_stream_entry(nquic_protocol_send:pre_encoded()) -> boolean().
-is_stream_entry({_, _, #stream{}}) -> true;
-is_stream_entry(_) -> false.
-
--spec requeue_deferred([nquic_protocol_send:pre_encoded()], nquic_protocol:state()) ->
-    nquic_protocol:state().
-requeue_deferred([], State) ->
-    State;
-requeue_deferred(Deferred, #conn_state{flow = Flow} = State) ->
-    {StreamPre, Others} = lists:partition(fun is_stream_entry/1, Deferred),
-    #conn_flow{
-        pending_app_frames = Frames,
-        pending_app_pre_encoded = Pre,
-        queued_app_send_bytes = Queued
-    } = Flow,
-    State#conn_state{
-        flow = Flow#conn_flow{
-            pending_app_frames = Frames ++ lists:reverse([F || {_, _, F} <- Others]),
-            pending_app_pre_encoded = Pre ++ lists:reverse(StreamPre),
-            queued_app_send_bytes =
-                Queued + lists:sum([stream_frame_bytes(F) || {_, _, F} <- StreamPre])
-        }
-    }.
-
 -spec flush_handshake(nquic_protocol:state()) -> {[iodata()], nquic_protocol:state()}.
 flush_handshake(#conn_state{flow = #conn_flow{pending_handshake_frames = []}} = State) ->
     {[], State};
@@ -357,6 +267,59 @@ flush_initial(State) ->
             {[], State2}
     end.
 
+-spec gate_packets(
+    [nquic_protocol_send:pre_encoded()],
+    pos_integer(),
+    pos_integer(),
+    integer(),
+    boolean(),
+    [[nquic_protocol_send:pre_encoded()]]
+) -> {[nquic_protocol_send:pre_encoded()], [nquic_protocol_send:pre_encoded()]}.
+gate_packets([], _Budget, _Overhead, _Room, _Exempt, Acc) ->
+    {lists:append(lists:reverse(Acc)), []};
+gate_packets(PreEncoded, Budget, Overhead, Room, Exempt, Acc) ->
+    {Packet, Rest} = nquic_protocol_send:take_frames_for_mtu_pre(PreEncoded, Budget),
+    Size = Overhead + lists:sum([S || {S, _, _} <- Packet]),
+    case {lists:all(fun is_not_ack_eliciting/1, Packet), Size =< Room, Exempt} of
+        {true, _, _} ->
+            gate_packets(Rest, Budget, Overhead, Room, Exempt, [Packet | Acc]);
+        {false, true, _} ->
+            gate_packets(Rest, Budget, Overhead, Room - Size, Exempt, [Packet | Acc]);
+        {false, false, true} ->
+            gate_packets(Rest, Budget, Overhead, Room - Size, false, [Packet | Acc]);
+        {false, false, false} ->
+            {NotEliciting, Held} = lists:partition(fun is_not_ack_eliciting/1, Packet ++ Rest),
+            {lists:append(lists:reverse(Acc)) ++ NotEliciting, Held}
+    end.
+
+-spec has_app_frames(nquic_protocol:state()) -> boolean().
+has_app_frames(#conn_state{
+    flow = #conn_flow{pending_app_frames = [], pending_app_pre_encoded = []},
+    streams_state = #conn_streams{pending_send_streams = PS}
+}) ->
+    map_size(PS) > 0;
+has_app_frames(_State) ->
+    true.
+
+-spec is_control_frame(nquic_frame:t()) -> boolean().
+is_control_frame(Frame) ->
+    not is_paced_frame(Frame).
+
+-spec is_not_ack_eliciting(nquic_protocol_send:pre_encoded()) -> boolean().
+is_not_ack_eliciting({_, _, #ack{}}) -> true;
+is_not_ack_eliciting({_, _, #padding{}}) -> true;
+is_not_ack_eliciting({_, _, #connection_close{}}) -> true;
+is_not_ack_eliciting(_) -> false.
+
+-spec is_paced_frame(nquic_frame:t()) -> boolean().
+is_paced_frame(#stream{}) -> true;
+is_paced_frame(#datagram{}) -> true;
+is_paced_frame(_) -> false.
+
+-spec is_stream_entry(nquic_protocol_send:pre_encoded()) -> boolean().
+is_stream_entry({_, _, #stream{}}) -> true;
+is_stream_entry(_) -> false.
+
 -spec maybe_piggyback_ack(boolean(), nquic_protocol:state()) -> nquic_protocol:state().
 maybe_piggyback_ack(true, State) ->
     nquic_protocol_ack:queue_pending_ack(State);
@@ -365,6 +328,16 @@ maybe_piggyback_ack(false, State) ->
         true -> nquic_protocol_ack:queue_pending_ack(State);
         false -> State
     end.
+
+-spec pre_encode([nquic_frame:t()]) -> [nquic_protocol_send:pre_encoded()].
+pre_encode(Frames) ->
+    [
+        begin
+            Enc = nquic_frame:encode(F),
+            {iolist_size(Enc), Enc, F}
+        end
+     || F <- Frames
+    ].
 
 -spec queue_app_frame(nquic_frame:t(), nquic_protocol:state()) -> {ok, nquic_protocol:state()}.
 queue_app_frame(Frame, State) ->
@@ -442,6 +415,26 @@ queue_initial_frame(Frame, State) ->
         flow = Flow0#conn_flow{pending_initial_frames = [Frame | Pending]}
     }}.
 
+-spec requeue_deferred([nquic_protocol_send:pre_encoded()], nquic_protocol:state()) ->
+    nquic_protocol:state().
+requeue_deferred([], State) ->
+    State;
+requeue_deferred(Deferred, #conn_state{flow = Flow} = State) ->
+    {StreamPre, Others} = lists:partition(fun is_stream_entry/1, Deferred),
+    #conn_flow{
+        pending_app_frames = Frames,
+        pending_app_pre_encoded = Pre,
+        queued_app_send_bytes = Queued
+    } = Flow,
+    State#conn_state{
+        flow = Flow#conn_flow{
+            pending_app_frames = Frames ++ lists:reverse([F || {_, _, F} <- Others]),
+            pending_app_pre_encoded = Pre ++ lists:reverse(StreamPre),
+            queued_app_send_bytes =
+                Queued + lists:sum([stream_frame_bytes(F) || {_, _, F} <- StreamPre])
+        }
+    }.
+
 -doc """
 Let the next flush send one ack-eliciting packet over the congestion
 window: a PTO probe (RFC 9002 §6.2.4) or the packet on entry to
@@ -467,3 +460,10 @@ stream_frame_bytes(#stream{stream_id = SID, offset = Off, length = Len}) ->
     nquic_protocol_streams_send:stream_frame_overhead(SID, Off) + Len;
 stream_frame_bytes(_) ->
     0.
+
+-spec worst_case_bytes([nquic_protocol_send:pre_encoded()], pos_integer(), non_neg_integer()) ->
+    non_neg_integer().
+worst_case_bytes([], _Overhead, Acc) ->
+    Acc;
+worst_case_bytes([{Size, _, _} | Rest], Overhead, Acc) ->
+    worst_case_bytes(Rest, Overhead, Acc + Size + Overhead).

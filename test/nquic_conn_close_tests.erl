@@ -8,17 +8,24 @@
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
 -include("nquic_transport.hrl").
+base_draining_data() ->
+    #conn_state{
+        role = client,
+        socket = undefined,
+        peer = undefined,
+        crypto = #conn_crypto{keys = #{}, cipher = aes_128_gcm},
+        loss_state = nquic_loss:init(),
+        streams_state = #conn_streams{},
+        path = #conn_path_mgmt{path_state = nquic_path:new(undefined)},
+        flow = #conn_flow{},
+        local_params = #transport_params{},
+        pn_spaces = #{},
+        app_next_pn = 0,
+        version = 1
+    }.
+
 cleanup_dispatch_no_table_test() ->
     Data = #conn_state{dispatch_table = undefined},
-    ?assertEqual(ok, nquic_conn_close:cleanup_dispatch(Data)).
-
-cleanup_dispatch_odcid_undefined_test() ->
-    Dispatch = nquic_dispatch:new(2),
-    Data = #conn_state{
-        dispatch_table = Dispatch,
-        path = #conn_path_mgmt{local_cids = #{}},
-        odcid = undefined
-    },
     ?assertEqual(ok, nquic_conn_close:cleanup_dispatch(Data)).
 
 cleanup_dispatch_odcid_empty_test() ->
@@ -41,6 +48,15 @@ cleanup_dispatch_odcid_registered_test() ->
     },
     ?assertEqual(ok, nquic_conn_close:cleanup_dispatch(Data)).
 
+cleanup_dispatch_odcid_undefined_test() ->
+    Dispatch = nquic_dispatch:new(2),
+    Data = #conn_state{
+        dispatch_table = Dispatch,
+        path = #conn_path_mgmt{local_cids = #{}},
+        odcid = undefined
+    },
+    ?assertEqual(ok, nquic_conn_close:cleanup_dispatch(Data)).
+
 close_owned_socket_client_test() ->
     {ok, Socket} = nquic_socket:open(0, #{}),
     Data = #conn_state{role = client, socket = Socket},
@@ -57,19 +73,6 @@ close_owned_socket_server_shared_test() ->
     ?assertEqual(ok, nquic_conn_close:close_owned_socket(Data)),
     ok = nquic_socket:close(Socket).
 
-send_connection_close_no_socket_test() ->
-    Data = #conn_state{
-        socket = undefined,
-        crypto = #conn_crypto{keys = #{}},
-        loss_state = nquic_loss:init()
-    },
-    ?assertEqual(
-        ok,
-        nquic_conn_close:send_connection_close(
-            Data, {transport_error, internal_error}, initial
-        )
-    ).
-
 enter_draining_idle_timeout_test() ->
     Data = base_draining_data(),
     {next_state, draining, _Data1, _Actions} =
@@ -84,6 +87,20 @@ enter_draining_other_error_test() ->
             handshake, {transport_error, frame_encoding_error}, Data
         ).
 
+fake_keys() ->
+    Key = crypto:strong_rand_bytes(16),
+    IV = crypto:strong_rand_bytes(12),
+    HP = crypto:strong_rand_bytes(16),
+    Role = nquic_keys:make_role_keys(aes_128_gcm, Key, IV, HP),
+    #{client => Role, server => Role}.
+
+send_close_frame_draining_test() ->
+    Frame = #connection_close{error_code = 0, frame_type = 0, reason_phrase = <<>>},
+    Data = base_draining_data(),
+    ?assertEqual(
+        ok, nquic_conn_close:send_close_frame(Frame, Data, draining)
+    ).
+
 send_close_frame_established_test() ->
     Frame = #connection_close{error_code = 0, frame_type = 0, reason_phrase = <<>>},
     Data = (base_draining_data())#conn_state{
@@ -91,13 +108,6 @@ send_close_frame_established_test() ->
     },
     ?assertEqual(
         ok, nquic_conn_close:send_close_frame(Frame, Data, established)
-    ).
-
-send_close_frame_draining_test() ->
-    Frame = #connection_close{error_code = 0, frame_type = 0, reason_phrase = <<>>},
-    Data = base_draining_data(),
-    ?assertEqual(
-        ok, nquic_conn_close:send_close_frame(Frame, Data, draining)
     ).
 
 send_close_frame_handshake_no_handshake_keys_test() ->
@@ -138,25 +148,15 @@ send_close_frame_unknown_state_test() ->
         ok, nquic_conn_close:send_close_frame(Frame, Data, mystery_state)
     ).
 
-base_draining_data() ->
-    #conn_state{
-        role = client,
+send_connection_close_no_socket_test() ->
+    Data = #conn_state{
         socket = undefined,
-        peer = undefined,
-        crypto = #conn_crypto{keys = #{}, cipher = aes_128_gcm},
-        loss_state = nquic_loss:init(),
-        streams_state = #conn_streams{},
-        path = #conn_path_mgmt{path_state = nquic_path:new(undefined)},
-        flow = #conn_flow{},
-        local_params = #transport_params{},
-        pn_spaces = #{},
-        app_next_pn = 0,
-        version = 1
-    }.
-
-fake_keys() ->
-    Key = crypto:strong_rand_bytes(16),
-    IV = crypto:strong_rand_bytes(12),
-    HP = crypto:strong_rand_bytes(16),
-    Role = nquic_keys:make_role_keys(aes_128_gcm, Key, IV, HP),
-    #{client => Role, server => Role}.
+        crypto = #conn_crypto{keys = #{}},
+        loss_state = nquic_loss:init()
+    },
+    ?assertEqual(
+        ok,
+        nquic_conn_close:send_connection_close(
+            Data, {transport_error, internal_error}, initial
+        )
+    ).

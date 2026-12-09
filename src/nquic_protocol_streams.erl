@@ -423,6 +423,19 @@ signal_blocked(stream_flow_control_blocked, Limit, StreamID, State) ->
             State1
     end.
 
+-spec stop_recv(nquic:stream_id(), non_neg_integer(), #stream_state{}, nquic_protocol:state()) ->
+    nquic_protocol:state().
+stop_recv(_StreamID, _AppErrorCode, #stream_state{recv_stopped = true}, State) ->
+    State;
+stop_recv(StreamID, AppErrorCode, Stream, State) ->
+    #stream_state{recv_state = RecvState, recv_max_offset = Received, recv_consumed = Consumed} =
+        Stream,
+    Frame = #stop_sending{stream_id = StreamID, app_error_code = AppErrorCode},
+    State1 = queue_if(RecvState =:= recv, Frame, State),
+    Stopped = nquic_stream_statem:stop_recv(Stream),
+    State2 = return_credit(StreamID, Stopped, Received - Consumed, State1),
+    nquic_protocol_streams_lifecycle:maybe_cleanup_stream(StreamID, State2).
+
 -doc """
 Stop reading stream `StreamID` (RFC 9000 Section 3.5). Drops the buffered
 data of the stream and counts it, and every later octet of the stream, as
@@ -442,19 +455,6 @@ stop_sending(StreamID, AppErrorCode, State) ->
                 {error, stream_state_error} = Error -> Error
             end
     end.
-
--spec stop_recv(nquic:stream_id(), non_neg_integer(), #stream_state{}, nquic_protocol:state()) ->
-    nquic_protocol:state().
-stop_recv(_StreamID, _AppErrorCode, #stream_state{recv_stopped = true}, State) ->
-    State;
-stop_recv(StreamID, AppErrorCode, Stream, State) ->
-    #stream_state{recv_state = RecvState, recv_max_offset = Received, recv_consumed = Consumed} =
-        Stream,
-    Frame = #stop_sending{stream_id = StreamID, app_error_code = AppErrorCode},
-    State1 = queue_if(RecvState =:= recv, Frame, State),
-    Stopped = nquic_stream_statem:stop_recv(Stream),
-    State2 = return_credit(StreamID, Stopped, Received - Consumed, State1),
-    nquic_protocol_streams_lifecycle:maybe_cleanup_stream(StreamID, State2).
 
 -spec stream_events(boolean(), nquic:stream_id(), client | server) -> [nquic_protocol:event()].
 stream_events(true, StreamID, Role) ->

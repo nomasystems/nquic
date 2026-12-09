@@ -5,10 +5,21 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+close_idempotent_test() ->
+    FakePid = spawn(fun() -> ok end),
+    timer:sleep(10),
+    ?assertEqual(ok, nquic_conn:close(FakePid)).
+
 info_closed_test() ->
     FakePid = spawn(fun() -> ok end),
     timer:sleep(10),
     ?assertEqual({error, closed}, nquic_conn:info(FakePid)).
+
+migrate_closed_test() ->
+    FakePid = spawn(fun() -> ok end),
+    timer:sleep(10),
+    Addr = nquic_socket:make_sockaddr({127, 0, 0, 1}, 0),
+    ?assertEqual({error, closed}, nquic_conn:migrate(FakePid, Addr)).
 
 peercert_closed_test() ->
     FakePid = spawn(fun() -> ok end),
@@ -29,14 +40,3 @@ streams_closed_test() ->
     FakePid = spawn(fun() -> ok end),
     timer:sleep(10),
     ?assertEqual({error, closed}, nquic_conn:streams(FakePid)).
-
-close_idempotent_test() ->
-    FakePid = spawn(fun() -> ok end),
-    timer:sleep(10),
-    ?assertEqual(ok, nquic_conn:close(FakePid)).
-
-migrate_closed_test() ->
-    FakePid = spawn(fun() -> ok end),
-    timer:sleep(10),
-    Addr = nquic_socket:make_sockaddr({127, 0, 0, 1}, 0),
-    ?assertEqual({error, closed}, nquic_conn:migrate(FakePid, Addr)).

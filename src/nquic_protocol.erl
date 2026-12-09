@@ -91,6 +91,14 @@ The caller is responsible for:
 %%%-----------------------------------------------------------------------------
 %% PUBLIC API
 %%%-----------------------------------------------------------------------------
+-spec add_pacer_timer(
+    integer(), {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}
+) -> {ok, [iodata()], state(), [timeout_action()]}.
+add_pacer_timer(NextUs, {ok, State}) ->
+    {ok, [], State, [pacer_timer_action(NextUs)]};
+add_pacer_timer(NextUs, {ok, Packets, State, Actions}) ->
+    {ok, Packets, State, [pacer_timer_action(NextUs) | Actions]}.
+
 -spec buffer_to_binary(iodata()) -> binary().
 buffer_to_binary(Buf) when is_binary(Buf) ->
     Buf;
@@ -299,23 +307,6 @@ do_flush(AppFrames, Limit, State0) ->
             end
     end.
 
--spec flush_app_frames(all | control, flush_limit(), state()) ->
-    {ok, [iodata()], state()} | {ok, state()}.
-flush_app_frames(all, Limit, State) ->
-    nquic_protocol_send_queues:flush_app(State, Limit);
-flush_app_frames(control, _Limit, State) ->
-    nquic_protocol_send_queues:flush_app_control(State).
-
--spec flush_pto_actions(state(), state()) -> {[timeout_action()], state()}.
-flush_pto_actions(#conn_state{loss_state = Before}, #conn_state{loss_state = After} = State) ->
-    case
-        nquic_loss:get_ack_eliciting_in_flight(After) >
-            nquic_loss:get_ack_eliciting_in_flight(Before)
-    of
-        true -> nquic_protocol_timer:arm_pto_timer(State);
-        false -> {[], State}
-    end.
-
 -spec emit_stream_inline(
     nquic:stream_id(),
     iodata(),
@@ -438,24 +429,12 @@ flush(
 flush(State, Limit) ->
     flush_paced(Limit, State).
 
--doc """
-Whether STREAM or DATAGRAM data, or a 1-RTT frame, is queued while the
-congestion window has room. After a flush that `Limit` cut short, the
-caller flushes again while this holds.
-""".
--spec has_send_pending(state()) -> boolean().
-has_send_pending(#conn_state{loss_state = undefined}) ->
-    false;
-has_send_pending(#conn_state{loss_state = LS} = State) ->
-    has_app_send(State) andalso nquic_loss:get_cwnd(LS) > nquic_loss:get_bytes_in_flight(LS).
-
--spec has_app_send(state()) -> boolean().
-has_app_send(
-    #conn_state{flow = #conn_flow{pending_app_frames = [], pending_app_pre_encoded = []}} = State
-) ->
-    nquic_protocol_streams_send:has_pending_send(State);
-has_app_send(_State) ->
-    true.
+-spec flush_app_frames(all | control, flush_limit(), state()) ->
+    {ok, [iodata()], state()} | {ok, state()}.
+flush_app_frames(all, Limit, State) ->
+    nquic_protocol_send_queues:flush_app(State, Limit);
+flush_app_frames(control, _Limit, State) ->
+    nquic_protocol_send_queues:flush_app_control(State).
 
 -spec flush_paced(flush_limit(), state()) ->
     {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}.
@@ -467,9 +446,15 @@ flush_paced(Limit, State0) ->
             add_pacer_timer(NextUs, do_flush(paced_flush(State0), Limit, State0))
     end.
 
--spec paced_flush(state()) -> all | control.
-paced_flush(#conn_state{flow = #conn_flow{cwnd_exempt = true}}) -> all;
-paced_flush(_State) -> control.
+-spec flush_pto_actions(state(), state()) -> {[timeout_action()], state()}.
+flush_pto_actions(#conn_state{loss_state = Before}, #conn_state{loss_state = After} = State) ->
+    case
+        nquic_loss:get_ack_eliciting_in_flight(After) >
+            nquic_loss:get_ack_eliciting_in_flight(Before)
+    of
+        true -> nquic_protocol_timer:arm_pto_timer(State);
+        false -> {[], State}
+    end.
 
 -doc """
 Handle a timer expiration before the connection is established.
@@ -497,6 +482,19 @@ handle_handshake_timeout(Phase, pto, State) ->
     {ok, [], State2, TimerActions};
 handle_handshake_timeout(_Phase, Type, State) ->
     handle_timeout(Type, State).
+
+-spec handle_loss_time(nquic_packet:space(), state()) ->
+    {ok, [event()], state(), [timeout_action()]}.
+handle_loss_time(Space, #conn_state{loss_state = Before} = State) ->
+    State1 = nquic_protocol_send:handle_loss_timeout(Space, State),
+    InFlight = nquic_loss:get_bytes_in_flight(State1#conn_state.loss_state),
+    {Events, State2} =
+        case InFlight < nquic_loss:get_bytes_in_flight(Before) of
+            true -> nquic_protocol_streams_send:scan_blocked_streams(State1);
+            false -> {[], State1}
+        end,
+    {TimerActions, State3} = nquic_protocol_timer:arm_pto_timer(State2),
+    {ok, Events, State3, TimerActions}.
 
 -doc """
 Process an incoming UDP packet.
@@ -546,19 +544,6 @@ handle_packet_notimers(PacketBin, Source, State, ECN) ->
     State1 = update_recv_anti_amp_ecn(byte_size(PacketBin), ECN, State),
     State2 = nquic_protocol_migration:apply_peer_update(Source, State1),
     nquic_protocol_recv:process_datagram(PacketBin, State2, []).
-
--spec handle_loss_time(nquic_packet:space(), state()) ->
-    {ok, [event()], state(), [timeout_action()]}.
-handle_loss_time(Space, #conn_state{loss_state = Before} = State) ->
-    State1 = nquic_protocol_send:handle_loss_timeout(Space, State),
-    InFlight = nquic_loss:get_bytes_in_flight(State1#conn_state.loss_state),
-    {Events, State2} =
-        case InFlight < nquic_loss:get_bytes_in_flight(Before) of
-            true -> nquic_protocol_streams_send:scan_blocked_streams(State1);
-            false -> {[], State1}
-        end,
-    {TimerActions, State3} = nquic_protocol_timer:arm_pto_timer(State2),
-    {ok, Events, State3, TimerActions}.
 
 -spec handle_pto(handshake | application, state()) ->
     {ok, [event()], state(), [timeout_action()]}.
@@ -662,6 +647,25 @@ handle_timeout(pace, State) ->
 has_app_keys(#conn_state{crypto = #conn_crypto{keys = Keys}}) ->
     maps:is_key(application, Keys).
 
+-spec has_app_send(state()) -> boolean().
+has_app_send(
+    #conn_state{flow = #conn_flow{pending_app_frames = [], pending_app_pre_encoded = []}} = State
+) ->
+    nquic_protocol_streams_send:has_pending_send(State);
+has_app_send(_State) ->
+    true.
+
+-doc """
+Whether STREAM or DATAGRAM data, or a 1-RTT frame, is queued while the
+congestion window has room. After a flush that `Limit` cut short, the
+caller flushes again while this holds.
+""".
+-spec has_send_pending(state()) -> boolean().
+has_send_pending(#conn_state{loss_state = undefined}) ->
+    false;
+has_send_pending(#conn_state{loss_state = LS} = State) ->
+    has_app_send(State) andalso nquic_loss:get_cwnd(LS) > nquic_loss:get_bytes_in_flight(LS).
+
 -doc "Get connection information as a map.".
 -spec info(atom(), state()) -> map().
 info(StateName, State) ->
@@ -716,6 +720,25 @@ monotonic_us() ->
 -spec odcid(state()) -> nquic:connection_id() | undefined.
 odcid(#conn_state{odcid = ODCID}) -> ODCID.
 
+-spec open_send_stream(nquic:stream_id(), state()) ->
+    {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
+    | {error, nquic_error:any_reason()}.
+open_send_stream(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
+    Local = nquic_frame_handler:is_locally_initiated(StreamID, Role),
+    case nquic_protocol_streams_lifecycle:is_closed_stream(StreamID, State) of
+        true ->
+            {error, stream_closed};
+        false when Local, StreamID > ?VARINT_MAX ->
+            {error, invalid_stream_id};
+        false when Local ->
+            {error, stream_state_error};
+        false ->
+            case peer_stream_unopened(StreamID, SS) of
+                true -> {error, stream_state_error};
+                false -> nquic_stream_manager:get_or_create(StreamID, SS#conn_streams.streams, Role)
+            end
+    end.
+
 -doc "Open a new stream. Returns `{ok, StreamId, State}` on success.".
 -spec open_stream(#{type => bidi | uni}, state()) ->
     {ok, nquic:stream_id(), state()} | {error, term()}.
@@ -750,36 +773,9 @@ open_stream(Opts, State) ->
             {ok, StreamId, State1#conn_state{streams_state = SS2}}
     end.
 
--spec add_pacer_timer(
-    integer(), {ok, [iodata()], state(), [timeout_action()]} | {ok, state()}
-) -> {ok, [iodata()], state(), [timeout_action()]}.
-add_pacer_timer(NextUs, {ok, State}) ->
-    {ok, [], State, [pacer_timer_action(NextUs)]};
-add_pacer_timer(NextUs, {ok, Packets, State, Actions}) ->
-    {ok, Packets, State, [pacer_timer_action(NextUs) | Actions]}.
-
--spec open_send_stream(nquic:stream_id(), state()) ->
-    {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
-    | {error, nquic_error:any_reason()}.
-open_send_stream(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
-    Local = nquic_frame_handler:is_locally_initiated(StreamID, Role),
-    case nquic_protocol_streams_lifecycle:is_closed_stream(StreamID, State) of
-        true ->
-            {error, stream_closed};
-        false when Local, StreamID > ?VARINT_MAX ->
-            {error, invalid_stream_id};
-        false when Local ->
-            {error, stream_state_error};
-        false ->
-            case peer_stream_unopened(StreamID, SS) of
-                true -> {error, stream_state_error};
-                false -> nquic_stream_manager:get_or_create(StreamID, SS#conn_streams.streams, Role)
-            end
-    end.
-
--spec peer_stream_unopened(nquic:stream_id(), #conn_streams{}) -> boolean().
-peer_stream_unopened(StreamID, #conn_streams{max_peer_bidi_stream_id = Max}) ->
-    Max =:= undefined orelse StreamID > Max.
+-spec paced_flush(state()) -> all | control.
+paced_flush(#conn_state{flow = #conn_flow{cwnd_exempt = true}}) -> all;
+paced_flush(_State) -> control.
 
 -spec pacer_timer_action(integer()) -> {set_timer, pace, pos_integer()}.
 pacer_timer_action(NextUs) ->
@@ -802,6 +798,10 @@ path_stats(#conn_state{loss_state = LS}) ->
 -doc "Get the current peer address.".
 -spec peer(state()) -> nquic_socket:sockaddr() | undefined.
 peer(#conn_state{peer = Peer}) -> Peer.
+
+-spec peer_stream_unopened(nquic:stream_id(), #conn_streams{}) -> boolean().
+peer_stream_unopened(StreamID, #conn_streams{max_peer_bidi_stream_id = Max}) ->
+    Max =:= undefined orelse StreamID > Max.
 
 -doc "Get the peer's TLS certificate in DER form, or `undefined` if none.".
 -spec peercert(state()) -> binary() | undefined.
@@ -951,15 +951,6 @@ read_stream(StreamID, #conn_state{streams_state = SS} = State) ->
     end.
 
 -doc """
-Stop reading a stream and ask the peer to stop sending on it (RFC 9000
-Section 3.5). See `nquic_protocol_streams:stop_sending/3`.
-""".
--spec stop_sending(nquic:stream_id(), non_neg_integer(), state()) ->
-    {ok, state()} | {error, stream_not_found | stream_state_error}.
-stop_sending(StreamID, AppErrorCode, State) ->
-    nquic_protocol_streams:stop_sending(StreamID, AppErrorCode, State).
-
--doc """
 Reset the send side of a stream with an application error code (RFC 9000
 Section 3.1). A unidirectional stream that the peer opened has no send
 side and gives `stream_state_error` (RFC 9000 Section 19.4).
@@ -1051,6 +1042,37 @@ send_datagram(Data, #conn_state{remote_params = RemoteParams} = State) ->
     end.
 
 -doc """
+Find the stream that a send names, or open the peer stream that it names.
+
+A stream that the local endpoint cannot send on is refused (RFC 9000
+Sections 2.1, 4.6 and 19.8):
+
+- A unidirectional stream that the peer opened, a peer stream that the
+  peer has not opened, and a local stream that `open_stream/2` has not
+  returned give `stream_state_error`. A peer stream is open when its ID
+  is at most the highest peer ID received, because the peer opens
+  streams of a type in order.
+- A local stream ID above `?VARINT_MAX` gives `invalid_stream_id`.
+- A stream that is closed and reclaimed gives `stream_closed`.
+
+An open peer stream that is not in the map is opened with
+`nquic_stream_manager:get_or_create/3`.
+""".
+-spec send_lookup(nquic:stream_id(), state()) ->
+    {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
+    | {error, nquic_error:any_reason()}.
+send_lookup(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
+    #conn_streams{streams = Streams} = SS,
+    case {nquic_frame_handler:i_can_send(StreamID, Role), maps:find(StreamID, Streams)} of
+        {false, _} ->
+            {error, stream_state_error};
+        {true, {ok, StreamState}} ->
+            {ok, StreamState, Streams};
+        {true, error} ->
+            open_send_stream(StreamID, State)
+    end.
+
+-doc """
 Queue a STREAM frame for sending. Call `flush/1` to encrypt and retrieve packets.
 On flow-control or congestion-control block, returns `{error, Reason, State}`
 with the stream recorded in the state's `blocked_streams` set. Callers that
@@ -1095,37 +1117,6 @@ send_stream_capped(StreamID, DataBin, Fin, State) ->
             end
     end.
 
--doc """
-Find the stream that a send names, or open the peer stream that it names.
-
-A stream that the local endpoint cannot send on is refused (RFC 9000
-Sections 2.1, 4.6 and 19.8):
-
-- A unidirectional stream that the peer opened, a peer stream that the
-  peer has not opened, and a local stream that `open_stream/2` has not
-  returned give `stream_state_error`. A peer stream is open when its ID
-  is at most the highest peer ID received, because the peer opens
-  streams of a type in order.
-- A local stream ID above `?VARINT_MAX` gives `invalid_stream_id`.
-- A stream that is closed and reclaimed gives `stream_closed`.
-
-An open peer stream that is not in the map is opened with
-`nquic_stream_manager:get_or_create/3`.
-""".
--spec send_lookup(nquic:stream_id(), state()) ->
-    {ok, #stream_state{}, #{nquic:stream_id() => #stream_state{}}}
-    | {error, nquic_error:any_reason()}.
-send_lookup(StreamID, #conn_state{role = Role, streams_state = SS} = State) ->
-    #conn_streams{streams = Streams} = SS,
-    case {nquic_frame_handler:i_can_send(StreamID, Role), maps:find(StreamID, Streams)} of
-        {false, _} ->
-            {error, stream_state_error};
-        {true, {ok, StreamState}} ->
-            {ok, StreamState, Streams};
-        {true, error} ->
-            open_send_stream(StreamID, State)
-    end.
-
 -spec signal_capped_limits(
     [{conn_flow_control_blocked | stream_flow_control_blocked, non_neg_integer()}],
     nquic:stream_id(),
@@ -1145,6 +1136,15 @@ send path through `socket:send/2` instead of `sendto`.
 """.
 -spec socket_connected(state()) -> boolean().
 socket_connected(#conn_state{socket_connected = Connected}) -> Connected.
+
+-doc """
+Stop reading a stream and ask the peer to stop sending on it (RFC 9000
+Section 3.5). See `nquic_protocol_streams:stop_sending/3`.
+""".
+-spec stop_sending(nquic:stream_id(), non_neg_integer(), state()) ->
+    {ok, state()} | {error, stream_not_found | stream_state_error}.
+stop_sending(StreamID, AppErrorCode, State) ->
+    nquic_protocol_streams:stop_sending(StreamID, AppErrorCode, State).
 
 -spec store_stream(
     nquic:stream_id(), #stream_state{}, #{nquic:stream_id() => #stream_state{}}, state()

@@ -24,16 +24,28 @@
     last_probe_time = 0 :: non_neg_integer()
 }).
 
-new_default_test() ->
-    S = nquic_pmtud:new(),
-    ?assertEqual(disabled, nquic_pmtud:get_state(S)),
-    ?assertEqual(?RFC9000_BASE_PLPMTU, nquic_pmtud:get_current_mtu(S)),
-    ?assertNot(nquic_pmtud:needs_probe(S)).
+ack_until_complete(S, 0) ->
+    S;
+ack_until_complete(S, N) ->
+    case nquic_pmtud:get_state(S) of
+        searching -> ack_until_complete(nquic_pmtud:on_probe_acked(S), N - 1);
+        _ -> S
+    end.
 
-new_custom_max_test() ->
-    S = nquic_pmtud:new(9000),
-    ?assertEqual(disabled, nquic_pmtud:get_state(S)),
-    ?assertEqual(9000, S#pmtud.search_high).
+black_hole_test() ->
+    S0 = nquic_pmtud:enable(nquic_pmtud:new()),
+    {ok, _, _, S1} = nquic_pmtud:generate_probe(S0),
+    S2 = nquic_pmtud:on_probe_acked(S1),
+    S3 = nquic_pmtud:on_black_hole(S2),
+    ?assertEqual(error, nquic_pmtud:get_state(S3)),
+    ?assertEqual(?RFC9000_BASE_PLPMTU, nquic_pmtud:get_current_mtu(S3)).
+
+disable_test() ->
+    S0 = nquic_pmtud:enable(nquic_pmtud:new()),
+    S1 = nquic_pmtud:disable(S0),
+    ?assertEqual(disabled, nquic_pmtud:get_state(S1)),
+    ?assertEqual(?RFC9000_BASE_PLPMTU, nquic_pmtud:get_current_mtu(S1)),
+    ?assertNot(nquic_pmtud:needs_probe(S1)).
 
 enable_test() ->
     S0 = nquic_pmtud:new(),
@@ -44,12 +56,9 @@ enable_test() ->
     ?assert(ProbeSize > ?RFC9000_BASE_PLPMTU),
     ?assert(ProbeSize =< ?MAX_PLPMTU).
 
-disable_test() ->
-    S0 = nquic_pmtud:enable(nquic_pmtud:new()),
-    S1 = nquic_pmtud:disable(S0),
-    ?assertEqual(disabled, nquic_pmtud:get_state(S1)),
-    ?assertEqual(?RFC9000_BASE_PLPMTU, nquic_pmtud:get_current_mtu(S1)),
-    ?assertNot(nquic_pmtud:needs_probe(S1)).
+generate_probe_not_needed_test() ->
+    S = nquic_pmtud:new(),
+    ?assertEqual({error, no_probe_needed}, nquic_pmtud:generate_probe(S)).
 
 generate_probe_test() ->
     S0 = nquic_pmtud:enable(nquic_pmtud:new()),
@@ -58,9 +67,32 @@ generate_probe_test() ->
     ?assert(Size > ?RFC9000_BASE_PLPMTU),
     ?assertNot(nquic_pmtud:needs_probe(S1)).
 
-generate_probe_not_needed_test() ->
+new_custom_max_test() ->
+    S = nquic_pmtud:new(9000),
+    ?assertEqual(disabled, nquic_pmtud:get_state(S)),
+    ?assertEqual(9000, S#pmtud.search_high).
+
+new_default_test() ->
     S = nquic_pmtud:new(),
-    ?assertEqual({error, no_probe_needed}, nquic_pmtud:generate_probe(S)).
+    ?assertEqual(disabled, nquic_pmtud:get_state(S)),
+    ?assertEqual(?RFC9000_BASE_PLPMTU, nquic_pmtud:get_current_mtu(S)),
+    ?assertNot(nquic_pmtud:needs_probe(S)).
+
+on_timeout_reprobes_test() ->
+    S0 = nquic_pmtud:new(1452),
+    S1 = nquic_pmtud:enable(S0),
+    {ok, _, _, S2} = nquic_pmtud:generate_probe(S1),
+    S3 = nquic_pmtud:on_probe_acked(S2),
+    S4 = search_until_complete(S3),
+    ?assertEqual(search_complete, nquic_pmtud:get_state(S4)),
+    S5 = nquic_pmtud:on_timeout(S4),
+    case nquic_pmtud:get_current_mtu(S4) < S4#pmtud.search_high of
+        true ->
+            ?assertEqual(searching, nquic_pmtud:get_state(S5)),
+            ?assert(nquic_pmtud:needs_probe(S5));
+        false ->
+            ?assertEqual(search_complete, nquic_pmtud:get_state(S5))
+    end.
 
 probe_acked_continues_search_test() ->
     S0 = nquic_pmtud:enable(nquic_pmtud:new()),
@@ -103,60 +135,17 @@ search_complete_reprobe_test() ->
     ?assertEqual(search_complete, nquic_pmtud:get_state(S3)),
     ?assertEqual(?RFC8899_PMTU_RAISE_TIMER_MS, nquic_pmtud:get_timer_ms(S3)).
 
-on_timeout_reprobes_test() ->
-    S0 = nquic_pmtud:new(1452),
-    S1 = nquic_pmtud:enable(S0),
-    {ok, _, _, S2} = nquic_pmtud:generate_probe(S1),
-    S3 = nquic_pmtud:on_probe_acked(S2),
-    S4 = search_until_complete(S3),
-    ?assertEqual(search_complete, nquic_pmtud:get_state(S4)),
-    S5 = nquic_pmtud:on_timeout(S4),
-    case nquic_pmtud:get_current_mtu(S4) < S4#pmtud.search_high of
-        true ->
-            ?assertEqual(searching, nquic_pmtud:get_state(S5)),
-            ?assert(nquic_pmtud:needs_probe(S5));
-        false ->
-            ?assertEqual(search_complete, nquic_pmtud:get_state(S5))
-    end.
-
-black_hole_test() ->
-    S0 = nquic_pmtud:enable(nquic_pmtud:new()),
-    {ok, _, _, S1} = nquic_pmtud:generate_probe(S0),
-    S2 = nquic_pmtud:on_probe_acked(S1),
-    S3 = nquic_pmtud:on_black_hole(S2),
-    ?assertEqual(error, nquic_pmtud:get_state(S3)),
-    ?assertEqual(?RFC9000_BASE_PLPMTU, nquic_pmtud:get_current_mtu(S3)).
-
-timer_disabled_test() ->
-    ?assertEqual(infinity, nquic_pmtud:get_timer_ms(nquic_pmtud:new())).
-
-timer_searching_test() ->
-    S = nquic_pmtud:enable(nquic_pmtud:new()),
-    ?assertEqual(infinity, nquic_pmtud:get_timer_ms(S)).
-
-search_until_complete(#pmtud{state = search_complete} = S) ->
-    S;
-search_until_complete(#pmtud{state = searching} = S) ->
-    case nquic_pmtud:needs_probe(S) of
-        true ->
-            {ok, _, _, S1} = nquic_pmtud:generate_probe(S),
-            S2 = nquic_pmtud:on_probe_acked(S1),
-            search_until_complete(S2);
-        false ->
-            S
-    end.
-
-%% Drive the full DPLPMTUD search to completion: enable (and the
-%% already-enabled idempotent arm) -> repeated probe acks until the
-%% binary search collapses to search_complete -> on_timeout from
-%% search_complete -> probe-loss give-up, exercising every arm.
+-doc """
+Drive the full DPLPMTUD search to completion: enable (and the
+already-enabled idempotent arm) -> repeated probe acks until the
+binary search collapses to search_complete -> on_timeout from
+search_complete -> probe-loss give-up, exercising every arm.
+""".
 search_lifecycle_test() ->
     S0 = nquic_pmtud:enable(nquic_pmtud:new(9000)),
     ?assertEqual(searching, nquic_pmtud:get_state(S0)),
     %% enable/1 on an already-enabled state is the identity arm.
     ?assertEqual(S0, nquic_pmtud:enable(S0)),
-    %% Ack probes until the search range collapses (search_complete),
-    %% bounded so a non-converging change can't hang the suite.
     Done = ack_until_complete(S0, 64),
     ?assertEqual(search_complete, nquic_pmtud:get_state(Done)),
     ?assert(nquic_pmtud:get_current_mtu(Done) >= ?RFC9000_BASE_PLPMTU),
@@ -171,10 +160,21 @@ search_lifecycle_test() ->
     T2 = nquic_pmtud:on_timeout(Lost),
     ?assert(nquic_pmtud:get_current_mtu(T2) >= ?RFC9000_BASE_PLPMTU).
 
-ack_until_complete(S, 0) ->
+search_until_complete(#pmtud{state = search_complete} = S) ->
     S;
-ack_until_complete(S, N) ->
-    case nquic_pmtud:get_state(S) of
-        searching -> ack_until_complete(nquic_pmtud:on_probe_acked(S), N - 1);
-        _ -> S
+search_until_complete(#pmtud{state = searching} = S) ->
+    case nquic_pmtud:needs_probe(S) of
+        true ->
+            {ok, _, _, S1} = nquic_pmtud:generate_probe(S),
+            S2 = nquic_pmtud:on_probe_acked(S1),
+            search_until_complete(S2);
+        false ->
+            S
     end.
+
+timer_disabled_test() ->
+    ?assertEqual(infinity, nquic_pmtud:get_timer_ms(nquic_pmtud:new())).
+
+timer_searching_test() ->
+    S = nquic_pmtud:enable(nquic_pmtud:new()),
+    ?assertEqual(infinity, nquic_pmtud:get_timer_ms(S)).

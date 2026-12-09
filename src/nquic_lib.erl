@@ -54,7 +54,6 @@ have no listener, and never receive it.
     handle_packet_batch_notimers/5,
     handle_packet_notimers/3,
     handle_packet_notimers/4,
-
     handshake_timeout/3,
     initiate_key_update/1,
     is_writable/2,
@@ -78,7 +77,6 @@ have no listener, and never receive it.
     send_fin/3,
     send_fin_noflush/3,
     server_accept_init/1,
-
     shutdown/1,
     shutdown/3,
     stop_sending/3,
@@ -921,21 +919,12 @@ path_stats(Ctx) ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL
 %%%-----------------------------------------------------------------------------
--spec flush_credit(nquic_protocol:state(), nquic_protocol:state(), nquic:ctx()) ->
-    {ok, nquic:ctx()}.
-flush_credit(
-    #conn_state{flow = #conn_flow{pending_app_frames = Frames}},
-    #conn_state{flow = #conn_flow{pending_app_frames = Frames}},
-    Ctx
-) ->
-    {ok, Ctx};
-flush_credit(_State0, _State1, Ctx) ->
-    flush_ctx(Ctx).
-
--spec flush_ctx(nquic:ctx()) -> {ok, nquic:ctx()}.
-flush_ctx(Ctx) ->
-    {Ctx1, TimerActions} = flush_chunks(Ctx, []),
-    {ok, nquic_lib_timer:apply_timer_actions(Ctx1, lists:ukeysort(2, TimerActions))}.
+-spec flush_again([iodata()], [nquic_protocol:timeout_action()], nquic_protocol:state()) ->
+    boolean().
+flush_again([], _TimerActions, _State) ->
+    false;
+flush_again([_ | _], TimerActions, State) ->
+    not lists:keymember(pace, 2, TimerActions) andalso nquic_protocol:has_send_pending(State).
 
 -spec flush_chunks(nquic:ctx(), [nquic_protocol:timeout_action()]) ->
     {nquic:ctx(), [nquic_protocol:timeout_action()]}.
@@ -962,12 +951,21 @@ flush_chunks(Ctx, NewestFirst) ->
             {nquic_ctx:set_state(Ctx, State1), NewestFirst}
     end.
 
--spec flush_again([iodata()], [nquic_protocol:timeout_action()], nquic_protocol:state()) ->
-    boolean().
-flush_again([], _TimerActions, _State) ->
-    false;
-flush_again([_ | _], TimerActions, State) ->
-    not lists:keymember(pace, 2, TimerActions) andalso nquic_protocol:has_send_pending(State).
+-spec flush_credit(nquic_protocol:state(), nquic_protocol:state(), nquic:ctx()) ->
+    {ok, nquic:ctx()}.
+flush_credit(
+    #conn_state{flow = #conn_flow{pending_app_frames = Frames}},
+    #conn_state{flow = #conn_flow{pending_app_frames = Frames}},
+    Ctx
+) ->
+    {ok, Ctx};
+flush_credit(_State0, _State1, Ctx) ->
+    flush_ctx(Ctx).
+
+-spec flush_ctx(nquic:ctx()) -> {ok, nquic:ctx()}.
+flush_ctx(Ctx) ->
+    {Ctx1, TimerActions} = flush_chunks(Ctx, []),
+    {ok, nquic_lib_timer:apply_timer_actions(Ctx1, lists:ukeysort(2, TimerActions))}.
 
 -spec recv_direct_ready(nquic:ctx(), nquic_socket:t()) ->
     {ok, [nquic_protocol:event()], nquic:ctx()} | {error, term(), nquic:ctx()}.

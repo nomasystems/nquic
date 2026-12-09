@@ -14,6 +14,8 @@
 -include("nquic_conn.hrl").
 -include("nquic_frame.hrl").
 -include("nquic_transport.hrl").
+address_validated(#conn_state{path = #conn_path_mgmt{address_validated = V}}) -> V.
+
 basic_handshake_test_() ->
     {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
         {Client, Server} = build_pair(verify_none),
@@ -34,104 +36,6 @@ basic_handshake_test_() ->
             ?_assert(address_validated(ServerEnd))
         ]
     end}.
-
-handshake_keys_match_test_() ->
-    {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
-        {Client, Server} = build_pair(verify_none),
-        {ok, ClientEnd, ServerEnd, _, _} = run_handshake(Client, Server),
-        ClientKeys = (crypto_state(ClientEnd))#conn_crypto.keys,
-        ServerKeys = (crypto_state(ServerEnd))#conn_crypto.keys,
-        [
-            ?_assert(maps:is_key(handshake, ClientKeys)),
-            ?_assert(maps:is_key(handshake, ServerKeys)),
-            ?_assert(maps:is_key(application, ClientKeys)),
-            ?_assert(maps:is_key(application, ServerKeys)),
-            ?_assert(maps:is_key(initial, ClientEnd#conn_state.pn_spaces)),
-            ?_assert(maps:is_key(handshake, ClientEnd#conn_state.pn_spaces)),
-            ?_assert(maps:is_key(application, ClientEnd#conn_state.pn_spaces)),
-            ?_assert(maps:is_key(handshake, ServerEnd#conn_state.pn_spaces)),
-            ?_assert(maps:is_key(application, ServerEnd#conn_state.pn_spaces))
-        ]
-    end}.
-
-server_alpn_mismatch_returns_protocol_error_test_() ->
-    {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
-        Client = build_client_with(<<"localhost">>, [<<"h3">>], verify_none),
-        Server = build_server_with([<<"hq-interop">>]),
-        {ok, Client1} = nquic_protocol_handshake:start_client_handshake(Client),
-        ClientHello = drain_initial_data(Client1),
-        Result = nquic_protocol_handshake:process_initial_crypto_server(ClientHello, Server),
-        [
-            ?_assertMatch({error, {transport_error, _}, _}, Result)
-        ]
-    end}.
-
-idempotent_initial_crypto_client_test_() ->
-    {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
-        {Client, Server} = build_pair(verify_none),
-        {ok, Client1} = nquic_protocol_handshake:start_client_handshake(Client),
-        ClientHello = drain_initial_data(Client1),
-        {ok, _, Server1} = nquic_protocol_handshake:process_initial_crypto_server(
-            ClientHello, Server
-        ),
-        ServerHello = drain_initial_data(Server1),
-        {ok, _, Client2} = nquic_protocol_handshake:process_initial_crypto_client(
-            ServerHello, Client1
-        ),
-        Crypto2 = crypto_state(Client2),
-        {ok, EventsDup, Client3} = nquic_protocol_handshake:process_initial_crypto_client(
-            ServerHello, Client2
-        ),
-        Crypto3 = crypto_state(Client3),
-        [
-            ?_assertEqual([], EventsDup),
-            ?_assertEqual(Crypto2#conn_crypto.keys, Crypto3#conn_crypto.keys)
-        ]
-    end}.
-
-run_handshake(Client0, Server0) ->
-    {ok, Client1} = nquic_protocol_handshake:start_client_handshake(Client0),
-    ClientHello = drain_initial_data(Client1),
-
-    {ok, ServerEvents1, Server1} =
-        nquic_protocol_handshake:process_initial_crypto_server(ClientHello, Server0),
-    ServerHello = drain_initial_data(Server1),
-    Flight = drain_handshake_data(Server1),
-    Server2 = clear_pending_all(Server1),
-
-    {ok, _ClientEv1, Client2} =
-        nquic_protocol_handshake:process_initial_crypto_client(ServerHello, Client1),
-    Client2a = clear_pending_initial(Client2),
-
-    {ok, ClientEvents2, Client3} =
-        nquic_protocol_handshake:process_handshake_crypto_client(Flight, Client2a),
-    Finished = drain_handshake_data(Client3),
-    Client4 = clear_pending_all(Client3),
-
-    {ok, ServerEvents2, Server3} =
-        nquic_protocol_handshake:process_handshake_crypto_server(Finished, Server2),
-
-    {ok, Client4, Server3, ClientEvents2, ServerEvents1 ++ ServerEvents2}.
-
-setup_apps() ->
-    {ok, Started} = application:ensure_all_started([crypto, asn1, public_key, ssl]),
-    ConfDir = test_conf_dir(),
-    nquic_test_util:ensure_test_certs(ConfDir),
-    #{started => Started, conf_dir => ConfDir}.
-
-cleanup_apps(_) ->
-    ok.
-
-test_conf_dir() ->
-    case filelib:is_dir("test/conf") of
-        true ->
-            "test/conf";
-        false ->
-            filename:join(code:lib_dir(nquic), "test/conf")
-    end.
-
-build_pair(Verify) ->
-    {build_client_with(<<"localhost">>, [<<"h3">>], Verify), build_server_with([<<"h3">>])}.
 
 build_client_with(Hostname, ALPN, Verify) ->
     DCID = nquic_keys:generate_connection_id(8),
@@ -175,6 +79,9 @@ build_client_with(Hostname, ALPN, Verify) ->
         crypto = Crypto,
         path = PathMgmt
     }.
+
+build_pair(Verify) ->
+    {build_client_with(<<"localhost">>, [<<"h3">>], Verify), build_server_with([<<"h3">>])}.
 
 build_server_with(ALPN) ->
     ConfDir = test_conf_dir(),
@@ -222,26 +129,8 @@ build_server_with(ALPN) ->
         path = PathMgmt
     }.
 
-drain_initial_data(State) ->
-    iolist_to_binary([
-        D
-     || #crypto{data = D} <- pending_initial(State)
-    ]).
-
-drain_handshake_data(State) ->
-    iolist_to_binary([
-        D
-     || #crypto{data = D} <- pending_handshake(State)
-    ]).
-
-pending_initial(#conn_state{flow = #conn_flow{pending_initial_frames = F}}) ->
-    lists:reverse(F).
-
-pending_handshake(#conn_state{flow = #conn_flow{pending_handshake_frames = F}}) ->
-    lists:reverse(F).
-
-clear_pending_initial(#conn_state{flow = Flow} = State) ->
-    State#conn_state{flow = Flow#conn_flow{pending_initial_frames = []}}.
+cleanup_apps(_) ->
+    ok.
 
 clear_pending_all(#conn_state{flow = Flow} = State) ->
     State#conn_state{
@@ -252,6 +141,117 @@ clear_pending_all(#conn_state{flow = Flow} = State) ->
         }
     }.
 
+clear_pending_initial(#conn_state{flow = Flow} = State) ->
+    State#conn_state{flow = Flow#conn_flow{pending_initial_frames = []}}.
+
 crypto_state(#conn_state{crypto = C}) -> C.
 
-address_validated(#conn_state{path = #conn_path_mgmt{address_validated = V}}) -> V.
+drain_handshake_data(State) ->
+    iolist_to_binary([
+        D
+     || #crypto{data = D} <- pending_handshake(State)
+    ]).
+
+drain_initial_data(State) ->
+    iolist_to_binary([
+        D
+     || #crypto{data = D} <- pending_initial(State)
+    ]).
+
+handshake_keys_match_test_() ->
+    {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
+        {Client, Server} = build_pair(verify_none),
+        {ok, ClientEnd, ServerEnd, _, _} = run_handshake(Client, Server),
+        ClientKeys = (crypto_state(ClientEnd))#conn_crypto.keys,
+        ServerKeys = (crypto_state(ServerEnd))#conn_crypto.keys,
+        [
+            ?_assert(maps:is_key(handshake, ClientKeys)),
+            ?_assert(maps:is_key(handshake, ServerKeys)),
+            ?_assert(maps:is_key(application, ClientKeys)),
+            ?_assert(maps:is_key(application, ServerKeys)),
+            ?_assert(maps:is_key(initial, ClientEnd#conn_state.pn_spaces)),
+            ?_assert(maps:is_key(handshake, ClientEnd#conn_state.pn_spaces)),
+            ?_assert(maps:is_key(application, ClientEnd#conn_state.pn_spaces)),
+            ?_assert(maps:is_key(handshake, ServerEnd#conn_state.pn_spaces)),
+            ?_assert(maps:is_key(application, ServerEnd#conn_state.pn_spaces))
+        ]
+    end}.
+
+idempotent_initial_crypto_client_test_() ->
+    {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
+        {Client, Server} = build_pair(verify_none),
+        {ok, Client1} = nquic_protocol_handshake:start_client_handshake(Client),
+        ClientHello = drain_initial_data(Client1),
+        {ok, _, Server1} = nquic_protocol_handshake:process_initial_crypto_server(
+            ClientHello, Server
+        ),
+        ServerHello = drain_initial_data(Server1),
+        {ok, _, Client2} = nquic_protocol_handshake:process_initial_crypto_client(
+            ServerHello, Client1
+        ),
+        Crypto2 = crypto_state(Client2),
+        {ok, EventsDup, Client3} = nquic_protocol_handshake:process_initial_crypto_client(
+            ServerHello, Client2
+        ),
+        Crypto3 = crypto_state(Client3),
+        [
+            ?_assertEqual([], EventsDup),
+            ?_assertEqual(Crypto2#conn_crypto.keys, Crypto3#conn_crypto.keys)
+        ]
+    end}.
+
+pending_handshake(#conn_state{flow = #conn_flow{pending_handshake_frames = F}}) ->
+    lists:reverse(F).
+
+pending_initial(#conn_state{flow = #conn_flow{pending_initial_frames = F}}) ->
+    lists:reverse(F).
+
+run_handshake(Client0, Server0) ->
+    {ok, Client1} = nquic_protocol_handshake:start_client_handshake(Client0),
+    ClientHello = drain_initial_data(Client1),
+
+    {ok, ServerEvents1, Server1} =
+        nquic_protocol_handshake:process_initial_crypto_server(ClientHello, Server0),
+    ServerHello = drain_initial_data(Server1),
+    Flight = drain_handshake_data(Server1),
+    Server2 = clear_pending_all(Server1),
+
+    {ok, _ClientEv1, Client2} =
+        nquic_protocol_handshake:process_initial_crypto_client(ServerHello, Client1),
+    Client2a = clear_pending_initial(Client2),
+
+    {ok, ClientEvents2, Client3} =
+        nquic_protocol_handshake:process_handshake_crypto_client(Flight, Client2a),
+    Finished = drain_handshake_data(Client3),
+    Client4 = clear_pending_all(Client3),
+
+    {ok, ServerEvents2, Server3} =
+        nquic_protocol_handshake:process_handshake_crypto_server(Finished, Server2),
+
+    {ok, Client4, Server3, ClientEvents2, ServerEvents1 ++ ServerEvents2}.
+
+server_alpn_mismatch_returns_protocol_error_test_() ->
+    {setup, fun setup_apps/0, fun cleanup_apps/1, fun(_) ->
+        Client = build_client_with(<<"localhost">>, [<<"h3">>], verify_none),
+        Server = build_server_with([<<"hq-interop">>]),
+        {ok, Client1} = nquic_protocol_handshake:start_client_handshake(Client),
+        ClientHello = drain_initial_data(Client1),
+        Result = nquic_protocol_handshake:process_initial_crypto_server(ClientHello, Server),
+        [
+            ?_assertMatch({error, {transport_error, _}, _}, Result)
+        ]
+    end}.
+
+setup_apps() ->
+    {ok, Started} = application:ensure_all_started([crypto, asn1, public_key, ssl]),
+    ConfDir = test_conf_dir(),
+    nquic_test_util:ensure_test_certs(ConfDir),
+    #{started => Started, conf_dir => ConfDir}.
+
+test_conf_dir() ->
+    case filelib:is_dir("test/conf") of
+        true ->
+            "test/conf";
+        false ->
+            filename:join(code:lib_dir(nquic), "test/conf")
+    end.

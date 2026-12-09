@@ -16,11 +16,7 @@
 %%%-------------------------------------------------------------------
 -module(nquic_echo_handler).
 
--export([start_link/1, init/1]).
-
--spec start_link(map()) -> {ok, pid()}.
-start_link(Opts) ->
-    proc_lib:start_link(?MODULE, init, [Opts]).
+-export([init/1, start_link/1]).
 
 -spec init(map()) -> no_return().
 init(Opts) ->
@@ -29,10 +25,13 @@ init(Opts) ->
     proc_lib:init_ack({ok, self()}),
     handshake_loop(Ctx, initial).
 
-%%%-------------------------------------------------------------------
-%%% Handshake phase: drive initial -> handshake -> established.
-%%%-------------------------------------------------------------------
+-spec start_link(map()) -> {ok, pid()}.
+start_link(Opts) ->
+    proc_lib:start_link(?MODULE, init, [Opts]).
 
+%%%-----------------------------------------------------------------------------
+%% HANDSHAKE PHASE: DRIVE INITIAL -> HANDSHAKE -> ESTABLISHED.
+%%%-----------------------------------------------------------------------------
 handshake_loop(Ctx, Phase) ->
     receive
         {packet, Source, Bin} ->
@@ -55,6 +54,14 @@ handshake_loop(Ctx, Phase) ->
             handshake_loop(Ctx, Phase)
     end.
 
+hs_dispatch(Events, Ctx, Phase) ->
+    case lists:member(connected, Events) of
+        true ->
+            serve_loop(echo_events(Events, Ctx));
+        false ->
+            handshake_loop(Ctx, next_phase(Events, Phase))
+    end.
+
 hs_packet({ok, Events, Ctx1}, Phase) ->
     {ok, Ctx2} = nquic_lib:flush(Ctx1),
     hs_dispatch(Events, Ctx2, Phase);
@@ -66,54 +73,26 @@ hs_timeout({ok, Events, Ctx1}, Phase) ->
 hs_timeout({error, Reason, Ctx1}, _Phase) ->
     close_error(Ctx1, Reason).
 
-hs_dispatch(Events, Ctx, Phase) ->
-    case lists:member(connected, Events) of
-        true ->
-            serve_loop(echo_events(Events, Ctx));
-        false ->
-            handshake_loop(Ctx, next_phase(Events, Phase))
-    end.
-
 next_phase(Events, Phase) ->
     case lists:keyfind(state_transition, 1, Events) of
         {state_transition, handshake} -> handshake;
         _ -> Phase
     end.
 
-%%%-------------------------------------------------------------------
-%%% Established phase: echo peer bidi streams.
-%%%-------------------------------------------------------------------
+%%%-----------------------------------------------------------------------------
+%% ESTABLISHED PHASE: ECHO PEER BIDI STREAMS.
+%%%-----------------------------------------------------------------------------
+close(Ctx) ->
+    _ = try_ignore(fun() -> nquic_lib:close(Ctx) end),
+    exit(normal).
 
-serve_loop(Ctx) ->
-    receive
-        {packet, Source, Bin} ->
-            serve_after(nquic_lib:handle_packet(Ctx, Source, Bin));
-        {packet, Source, Bin, ECN} ->
-            serve_after(nquic_lib:handle_packet(Ctx, Source, Bin, ECN));
-        {immediate_packet, Source, Bin} ->
-            serve_after(nquic_lib:handle_packet(Ctx, Source, Bin));
-        {packet_batch, Source, Buf, GsoSize, ECN} ->
-            serve_after(nquic_lib:handle_packet_batch(Ctx, Source, Buf, GsoSize, ECN));
-        {quic_timeout, Type} ->
-            serve_after(nquic_lib:timeout(Ctx, Type));
-        {quic_drain, _Listener} ->
-            close(Ctx);
-        stop ->
-            close(Ctx);
-        {'EXIT', _From, _Reason} ->
-            close(Ctx);
-        _Other ->
-            serve_loop(Ctx)
-    end.
-
-serve_after({ok, Events, Ctx1}) ->
-    {ok, Ctx2} = nquic_lib:flush(Ctx1),
-    case lists:member(connection_closed, Events) of
-        true -> close(Ctx2);
-        false -> serve_loop(echo_events(Events, Ctx2))
-    end;
-serve_after({error, Reason, Ctx1}) ->
-    close_error(Ctx1, Reason).
+close_error(Ctx, Reason) ->
+    CloseOpts = #{
+        error_code => nquic_protocol:error_code(Reason),
+        reason => nquic_protocol:error_to_reason_phrase(Reason)
+    },
+    _ = try_ignore(fun() -> nquic_lib:close(Ctx, CloseOpts) end),
+    exit(normal).
 
 echo_events([], Ctx) ->
     Ctx;
@@ -136,17 +115,36 @@ maybe_echo(Sid, Ctx) ->
             Ctx
     end.
 
-close(Ctx) ->
-    _ = try_ignore(fun() -> nquic_lib:close(Ctx) end),
-    exit(normal).
+serve_after({ok, Events, Ctx1}) ->
+    {ok, Ctx2} = nquic_lib:flush(Ctx1),
+    case lists:member(connection_closed, Events) of
+        true -> close(Ctx2);
+        false -> serve_loop(echo_events(Events, Ctx2))
+    end;
+serve_after({error, Reason, Ctx1}) ->
+    close_error(Ctx1, Reason).
 
-close_error(Ctx, Reason) ->
-    CloseOpts = #{
-        error_code => nquic_protocol:error_code(Reason),
-        reason => nquic_protocol:error_to_reason_phrase(Reason)
-    },
-    _ = try_ignore(fun() -> nquic_lib:close(Ctx, CloseOpts) end),
-    exit(normal).
+serve_loop(Ctx) ->
+    receive
+        {packet, Source, Bin} ->
+            serve_after(nquic_lib:handle_packet(Ctx, Source, Bin));
+        {packet, Source, Bin, ECN} ->
+            serve_after(nquic_lib:handle_packet(Ctx, Source, Bin, ECN));
+        {immediate_packet, Source, Bin} ->
+            serve_after(nquic_lib:handle_packet(Ctx, Source, Bin));
+        {packet_batch, Source, Buf, GsoSize, ECN} ->
+            serve_after(nquic_lib:handle_packet_batch(Ctx, Source, Buf, GsoSize, ECN));
+        {quic_timeout, Type} ->
+            serve_after(nquic_lib:timeout(Ctx, Type));
+        {quic_drain, _Listener} ->
+            close(Ctx);
+        stop ->
+            close(Ctx);
+        {'EXIT', _From, _Reason} ->
+            close(Ctx);
+        _Other ->
+            serve_loop(Ctx)
+    end.
 
 try_ignore(Fun) ->
     try

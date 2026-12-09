@@ -26,11 +26,8 @@ long_header_initial_test() ->
         nquic_packet:parse_header(Bin)
     ).
 
-short_header_test() ->
-    DCID = <<1, 2, 3, 4, 5, 6, 7, 8>>,
-    FirstByte = 2#01000000,
-    Bin = <<FirstByte, DCID/binary, "packet_number_and_payload">>,
-    ?assertMatch({ok, #short_header{dcid = DCID}, _}, nquic_packet:parse_header(Bin, 8)).
+parse_retry_too_short_test() ->
+    ?assertEqual({error, retry_token_too_short}, nquic_packet:parse_retry(<<0:128>>, <<>>)).
 
 retry_parse_header_test() ->
     DCID = <<1, 2, 3, 4>>,
@@ -57,27 +54,29 @@ retry_parse_retry_roundtrip_test() ->
     ?assertEqual(16, byte_size(IntegrityTag)),
     ?assertEqual(ok, nquic_retry:verify_integrity_tag(ODCID, PacketNoTag, IntegrityTag)).
 
-parse_retry_too_short_test() ->
-    ?assertEqual({error, retry_token_too_short}, nquic_packet:parse_retry(<<0:128>>, <<>>)).
+short_header_test() ->
+    DCID = <<1, 2, 3, 4, 5, 6, 7, 8>>,
+    FirstByte = 2#01000000,
+    Bin = <<FirstByte, DCID/binary, "packet_number_and_payload">>,
+    ?assertMatch({ok, #short_header{dcid = DCID}, _}, nquic_packet:parse_header(Bin, 8)).
 
-v1_type_bits_test() ->
-    ?assertEqual(0, nquic_packet:packet_type_bits(initial, 1)),
-    ?assertEqual(1, nquic_packet:packet_type_bits(rtt0, 1)),
-    ?assertEqual(2, nquic_packet:packet_type_bits(handshake, 1)),
-    ?assertEqual(3, nquic_packet:packet_type_bits(retry, 1)).
-
-v2_type_bits_test() ->
-    V2 = 16#6b3343cf,
-    ?assertEqual(1, nquic_packet:packet_type_bits(initial, V2)),
-    ?assertEqual(2, nquic_packet:packet_type_bits(rtt0, V2)),
-    ?assertEqual(3, nquic_packet:packet_type_bits(handshake, V2)),
-    ?assertEqual(0, nquic_packet:packet_type_bits(retry, V2)).
+supported_versions_test() ->
+    Versions = nquic_packet:supported_versions(),
+    ?assert(lists:member(1, Versions)),
+    ?assert(lists:member(16#6b3343cf, Versions)),
+    ?assertEqual(16#6b3343cf, hd(Versions)).
 
 v1_bits_to_type_test() ->
     ?assertEqual(initial, nquic_packet:bits_to_packet_type(0, 1)),
     ?assertEqual(rtt0, nquic_packet:bits_to_packet_type(1, 1)),
     ?assertEqual(handshake, nquic_packet:bits_to_packet_type(2, 1)),
     ?assertEqual(retry, nquic_packet:bits_to_packet_type(3, 1)).
+
+v1_type_bits_test() ->
+    ?assertEqual(0, nquic_packet:packet_type_bits(initial, 1)),
+    ?assertEqual(1, nquic_packet:packet_type_bits(rtt0, 1)),
+    ?assertEqual(2, nquic_packet:packet_type_bits(handshake, 1)),
+    ?assertEqual(3, nquic_packet:packet_type_bits(retry, 1)).
 
 v2_bits_to_type_test() ->
     V2 = 16#6b3343cf,
@@ -98,8 +97,9 @@ v2_roundtrip_type_bits_test() ->
         Types
     ).
 
-supported_versions_test() ->
-    Versions = nquic_packet:supported_versions(),
-    ?assert(lists:member(1, Versions)),
-    ?assert(lists:member(16#6b3343cf, Versions)),
-    ?assertEqual(16#6b3343cf, hd(Versions)).
+v2_type_bits_test() ->
+    V2 = 16#6b3343cf,
+    ?assertEqual(1, nquic_packet:packet_type_bits(initial, V2)),
+    ?assertEqual(2, nquic_packet:packet_type_bits(rtt0, V2)),
+    ?assertEqual(3, nquic_packet:packet_type_bits(handshake, V2)),
+    ?assertEqual(0, nquic_packet:packet_type_bits(retry, V2)).

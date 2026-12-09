@@ -28,11 +28,9 @@ connection ID generation.
     master_secrets/2,
     master_secrets/3,
     peer_keys/2,
-
     qhkdf_expand/4,
     qhkdf_expand/5,
     resolve_role_keys/2,
-
     update_traffic_secret/3
 ]).
 

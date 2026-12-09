@@ -21,110 +21,19 @@ all() ->
         handshake_works_after_full_restart_test
     ].
 
+end_per_suite(_Config) ->
+    ssl:stop(),
+    ok.
+
 init_per_suite(Config) ->
     ssl:start(),
     application:ensure_all_started(crypto),
     ok = nquic_test_util:ensure_test_certs(conf_dir()),
     Config.
 
-end_per_suite(_Config) ->
-    ssl:stop(),
-    ok.
-
 %%%-----------------------------------------------------------------------------
 %% TESTS
 %%%-----------------------------------------------------------------------------
-
-which_children_returns_expected_tree_test(_Config) ->
-    {ok, Listener} = start_listener(),
-    try
-        Children = supervisor:which_children(Listener),
-        Ids = lists:sort([Id || {Id, _, _, _} <- Children]),
-        ?assertEqual(
-            [
-                nquic_listener_mgr,
-                nquic_partitions_sup,
-                nquic_receiver_sup
-            ],
-            Ids
-        ),
-        ?assertEqual(nquic_listener_sup, supervisor:get_callback_module(Listener))
-    after
-        stop_listener(Listener)
-    end.
-
-receiver_sup_kill_does_not_affect_mgr_test(_Config) ->
-    {ok, Listener} = start_listener(),
-    try
-        MgrBefore = child(Listener, nquic_listener_mgr),
-        PartitionsBefore = child(Listener, nquic_partitions_sup),
-        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
-        exit(ReceiverSupBefore, kill),
-        wait_until(fun() ->
-            child(Listener, nquic_receiver_sup) =/= ReceiverSupBefore
-        end),
-        ?assertEqual(MgrBefore, child(Listener, nquic_listener_mgr)),
-        ?assertEqual(PartitionsBefore, child(Listener, nquic_partitions_sup))
-    after
-        stop_listener(Listener)
-    end.
-
-partitions_sup_kill_restarts_receivers_test(_Config) ->
-    {ok, Listener} = start_listener(),
-    try
-        MgrBefore = child(Listener, nquic_listener_mgr),
-        PartitionsBefore = child(Listener, nquic_partitions_sup),
-        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
-        exit(PartitionsBefore, kill),
-        wait_until(fun() ->
-            child(Listener, nquic_partitions_sup) =/= PartitionsBefore
-        end),
-        ?assertEqual(MgrBefore, child(Listener, nquic_listener_mgr)),
-        ?assertNotEqual(ReceiverSupBefore, child(Listener, nquic_receiver_sup))
-    after
-        stop_listener(Listener)
-    end.
-
-mgr_kill_cascades_full_subtree_test(_Config) ->
-    {ok, Listener} = start_listener(),
-    try
-        MgrBefore = child(Listener, nquic_listener_mgr),
-        PartitionsBefore = child(Listener, nquic_partitions_sup),
-        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
-        exit(MgrBefore, kill),
-        wait_until(fun() -> child(Listener, nquic_listener_mgr) =/= MgrBefore end),
-        ?assertNotEqual(PartitionsBefore, child(Listener, nquic_partitions_sup)),
-        ?assertNotEqual(ReceiverSupBefore, child(Listener, nquic_receiver_sup))
-    after
-        stop_listener(Listener)
-    end.
-
-single_partition_kill_is_contained_test(_Config) ->
-    %% Killing one partition under nquic_partitions_sup must NOT cascade
-    %% out to the listener_sup tree (one_for_one inside partitions_sup).
-    {ok, Listener} = start_listener(),
-    try
-        MgrBefore = child(Listener, nquic_listener_mgr),
-        PartitionsSup = child(Listener, nquic_partitions_sup),
-        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
-        [{Id, OldPid, _, _} | _] = supervisor:which_children(PartitionsSup),
-        exit(OldPid, kill),
-        wait_until(fun() ->
-            {Id, NewPid, _, _} = lists:keyfind(Id, 1, supervisor:which_children(PartitionsSup)),
-            is_pid(NewPid) andalso NewPid =/= OldPid
-        end),
-        ?assertEqual(MgrBefore, child(Listener, nquic_listener_mgr)),
-        ?assertEqual(PartitionsSup, child(Listener, nquic_partitions_sup)),
-        ?assertEqual(ReceiverSupBefore, child(Listener, nquic_receiver_sup)),
-        %% New partition pid is republished into dispatch ETS by its init.
-        {ok, Dispatch} = nquic_listener:get_dispatch(Listener),
-        {partition, Idx} = Id,
-        {Id, Pid2, _, _} = lists:keyfind(Id, 1, supervisor:which_children(PartitionsSup)),
-        ?assertEqual(Pid2, nquic_dispatch:get_partition(Dispatch, Idx))
-    after
-        stop_listener(Listener)
-    end.
-
 handshake_works_after_full_restart_test(_Config) ->
     {ok, Listener} = start_listener(),
     try
@@ -154,10 +63,97 @@ handshake_works_after_full_restart_test(_Config) ->
         stop_listener(Listener)
     end.
 
-%%%-----------------------------------------------------------------------------
-%% Helpers
-%%%-----------------------------------------------------------------------------
+mgr_kill_cascades_full_subtree_test(_Config) ->
+    {ok, Listener} = start_listener(),
+    try
+        MgrBefore = child(Listener, nquic_listener_mgr),
+        PartitionsBefore = child(Listener, nquic_partitions_sup),
+        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
+        exit(MgrBefore, kill),
+        wait_until(fun() -> child(Listener, nquic_listener_mgr) =/= MgrBefore end),
+        ?assertNotEqual(PartitionsBefore, child(Listener, nquic_partitions_sup)),
+        ?assertNotEqual(ReceiverSupBefore, child(Listener, nquic_receiver_sup))
+    after
+        stop_listener(Listener)
+    end.
 
+partitions_sup_kill_restarts_receivers_test(_Config) ->
+    {ok, Listener} = start_listener(),
+    try
+        MgrBefore = child(Listener, nquic_listener_mgr),
+        PartitionsBefore = child(Listener, nquic_partitions_sup),
+        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
+        exit(PartitionsBefore, kill),
+        wait_until(fun() ->
+            child(Listener, nquic_partitions_sup) =/= PartitionsBefore
+        end),
+        ?assertEqual(MgrBefore, child(Listener, nquic_listener_mgr)),
+        ?assertNotEqual(ReceiverSupBefore, child(Listener, nquic_receiver_sup))
+    after
+        stop_listener(Listener)
+    end.
+
+receiver_sup_kill_does_not_affect_mgr_test(_Config) ->
+    {ok, Listener} = start_listener(),
+    try
+        MgrBefore = child(Listener, nquic_listener_mgr),
+        PartitionsBefore = child(Listener, nquic_partitions_sup),
+        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
+        exit(ReceiverSupBefore, kill),
+        wait_until(fun() ->
+            child(Listener, nquic_receiver_sup) =/= ReceiverSupBefore
+        end),
+        ?assertEqual(MgrBefore, child(Listener, nquic_listener_mgr)),
+        ?assertEqual(PartitionsBefore, child(Listener, nquic_partitions_sup))
+    after
+        stop_listener(Listener)
+    end.
+
+single_partition_kill_is_contained_test(_Config) ->
+    {ok, Listener} = start_listener(),
+    try
+        MgrBefore = child(Listener, nquic_listener_mgr),
+        PartitionsSup = child(Listener, nquic_partitions_sup),
+        ReceiverSupBefore = child(Listener, nquic_receiver_sup),
+        [{Id, OldPid, _, _} | _] = supervisor:which_children(PartitionsSup),
+        exit(OldPid, kill),
+        wait_until(fun() ->
+            {Id, NewPid, _, _} = lists:keyfind(Id, 1, supervisor:which_children(PartitionsSup)),
+            is_pid(NewPid) andalso NewPid =/= OldPid
+        end),
+        ?assertEqual(MgrBefore, child(Listener, nquic_listener_mgr)),
+        ?assertEqual(PartitionsSup, child(Listener, nquic_partitions_sup)),
+        ?assertEqual(ReceiverSupBefore, child(Listener, nquic_receiver_sup)),
+        %% New partition pid is republished into dispatch ETS by its init.
+        {ok, Dispatch} = nquic_listener:get_dispatch(Listener),
+        {partition, Idx} = Id,
+        {Id, Pid2, _, _} = lists:keyfind(Id, 1, supervisor:which_children(PartitionsSup)),
+        ?assertEqual(Pid2, nquic_dispatch:get_partition(Dispatch, Idx))
+    after
+        stop_listener(Listener)
+    end.
+
+which_children_returns_expected_tree_test(_Config) ->
+    {ok, Listener} = start_listener(),
+    try
+        Children = supervisor:which_children(Listener),
+        Ids = lists:sort([Id || {Id, _, _, _} <- Children]),
+        ?assertEqual(
+            [
+                nquic_listener_mgr,
+                nquic_partitions_sup,
+                nquic_receiver_sup
+            ],
+            Ids
+        ),
+        ?assertEqual(nquic_listener_sup, supervisor:get_callback_module(Listener))
+    after
+        stop_listener(Listener)
+    end.
+
+%%%-----------------------------------------------------------------------------
+%% HELPERS
+%%%-----------------------------------------------------------------------------
 child(Sup, Id) ->
     Children = supervisor:which_children(Sup),
     {Id, Pid, _, _} = lists:keyfind(Id, 1, Children),

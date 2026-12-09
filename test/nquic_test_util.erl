@@ -40,21 +40,6 @@ ensure_test_fixture(Path, Size) when is_integer(Size), Size >= 0 ->
             write_fixture(Path, Size)
     end.
 
-write_fixture(Path, Size) ->
-    {ok, Fd} = file:open(Path, [write, binary, raw]),
-    try
-        write_chunks(Fd, Size)
-    after
-        _ = file:close(Fd)
-    end.
-
-write_chunks(_Fd, 0) ->
-    ok;
-write_chunks(Fd, Remaining) ->
-    Chunk = min(Remaining, 65_536),
-    ok = file:write(Fd, <<0:(Chunk * 8)>>),
-    write_chunks(Fd, Remaining - Chunk).
-
 -spec recv_all(nquic_ctx_driver:driver(), nquic:stream_id(), timeout()) ->
     {ok, binary(), fin} | {error, term()}.
 recv_all(Drv, StreamId, Timeout) ->
@@ -67,4 +52,19 @@ recv_all(Drv, StreamId, Timeout, Acc) ->
         {ok, Data, fin} -> {ok, <<Acc/binary, Data/binary>>, fin};
         {ok, Data, nofin} -> recv_all(Drv, StreamId, Timeout, <<Acc/binary, Data/binary>>);
         {error, _} = Err -> Err
+    end.
+
+write_chunks(_Fd, 0) ->
+    ok;
+write_chunks(Fd, Remaining) ->
+    Chunk = min(Remaining, 65_536),
+    ok = file:write(Fd, <<0:(Chunk * 8)>>),
+    write_chunks(Fd, Remaining - Chunk).
+
+write_fixture(Path, Size) ->
+    {ok, Fd} = file:open(Path, [write, binary, raw]),
+    try
+        write_chunks(Fd, Size)
+    after
+        _ = file:close(Fd)
     end.

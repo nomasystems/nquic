@@ -5,6 +5,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+decode_incomplete_test() ->
+    ?assertMatch({error, incomplete_binary}, nquic_varint:decode(<<1:2, 1:6>>)).
+
 encode_decode_test_() ->
     [
         {"1 byte low", ?_assertMatch(<<0:2, 0:6>>, nquic_varint:encode(0))},
@@ -26,9 +29,6 @@ roundtrip_test() ->
         ?_assertEqual({ok, V, <<>>}, nquic_varint:decode(nquic_varint:encode(V)))
      || V <- Values
     ].
-
-decode_incomplete_test() ->
-    ?assertMatch({error, incomplete_binary}, nquic_varint:decode(<<1:2, 1:6>>)).
 
 safe_encode_test() ->
     ?assertEqual({ok, <<0:2, 42:6>>}, nquic_varint:safe_encode(42)),

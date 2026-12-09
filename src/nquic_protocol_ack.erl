@@ -31,6 +31,27 @@ module-qualified.
 ]).
 
 -doc """
+The ACK Delay field of an ACK frame sent now: the time since the largest
+packet number was received, scaled by the local `ack_delay_exponent`
+(RFC 9000 §13.2.5, §19.3). ACK frames in Initial and Handshake packets
+carry 0, because the peer does not use their delay (RFC 9000 §19.3).
+""".
+-spec ack_delay(nquic_packet:space(), nquic_protocol:state()) -> non_neg_integer().
+ack_delay(application, #conn_state{
+    app_largest_received_us = ReceivedUs,
+    local_params = #transport_params{ack_delay_exponent = Exponent}
+}) when is_integer(ReceivedUs) ->
+    (erlang:monotonic_time(microsecond) - ReceivedUs) bsr Exponent;
+ack_delay(_Space, _State) ->
+    0.
+
+-spec ack_on_ce(nquic_socket:ecn_mark(), nquic_protocol:state()) -> nquic_protocol:state().
+ack_on_ce(ce, State) ->
+    State#conn_state{ack_immediate = true};
+ack_on_ce(_ECN, State) ->
+    State.
+
+-doc """
 Apply RFC 9000 §13.2.4 pruning to `received_ranges` for `Space`.
 
 `AckedFrames` is the flattened frame list returned by
@@ -62,12 +83,6 @@ apply_received_ranges_prune(Space, AckedFrames, State) ->
             end
     end.
 
--spec ack_on_ce(nquic_socket:ecn_mark(), nquic_protocol:state()) -> nquic_protocol:state().
-ack_on_ce(ce, State) ->
-    State#conn_state{ack_immediate = true};
-ack_on_ce(_ECN, State) ->
-    State.
-
 -spec build_ack_for_space(nquic_packet:space(), nquic_protocol:state()) -> {ok, #ack{}} | none.
 build_ack_for_space(Space, #conn_state{pn_spaces = PnSpaces} = State) ->
     SpaceMap = maps:get(Space, PnSpaces, #{}),
@@ -87,21 +102,6 @@ build_ack_for_space(Space, #conn_state{pn_spaces = PnSpaces} = State) ->
         [] ->
             none
     end.
-
--doc """
-The ACK Delay field of an ACK frame sent now: the time since the largest
-packet number was received, scaled by the local `ack_delay_exponent`
-(RFC 9000 §13.2.5, §19.3). ACK frames in Initial and Handshake packets
-carry 0, because the peer does not use their delay (RFC 9000 §19.3).
-""".
--spec ack_delay(nquic_packet:space(), nquic_protocol:state()) -> non_neg_integer().
-ack_delay(application, #conn_state{
-    app_largest_received_us = ReceivedUs,
-    local_params = #transport_params{ack_delay_exponent = Exponent}
-}) when is_integer(ReceivedUs) ->
-    (erlang:monotonic_time(microsecond) - ReceivedUs) bsr Exponent;
-ack_delay(_Space, _State) ->
-    0.
 
 -spec ecn_counts_from_space(map()) ->
     {non_neg_integer(), non_neg_integer(), non_neg_integer()} | undefined.
@@ -201,14 +201,6 @@ prune_received_ranges([{H, _L} | _Rest], Threshold) when H =< Threshold ->
 prune_received_ranges([{H, _L} | _Rest], Threshold) ->
     [{H, Threshold + 1}].
 
--doc "Queue the pending application ACK as a frame and clear the pending state.".
--spec queue_pending_ack(nquic_protocol:state()) -> nquic_protocol:state().
-queue_pending_ack(#conn_state{pending_ack_count = 0} = State) ->
-    State;
-queue_pending_ack(State) ->
-    State1 = force_queue_ack(application, State),
-    State1#conn_state{pending_ack_count = 0, ack_immediate = false}.
-
 -spec queue_ack_for_space(nquic_packet:space(), nquic_protocol:state()) -> nquic_protocol:state().
 queue_ack_for_space(initial, State) ->
     queue_initial_ack(build_ack_for_space(initial, State), State);
@@ -244,6 +236,14 @@ queue_initial_ack({ok, AckFrame}, State) ->
     State1;
 queue_initial_ack(none, State) ->
     State.
+
+-doc "Queue the pending application ACK as a frame and clear the pending state.".
+-spec queue_pending_ack(nquic_protocol:state()) -> nquic_protocol:state().
+queue_pending_ack(#conn_state{pending_ack_count = 0} = State) ->
+    State;
+queue_pending_ack(State) ->
+    State1 = force_queue_ack(application, State),
+    State1#conn_state{pending_ack_count = 0, ack_immediate = false}.
 
 -spec ranges_to_ack_ranges(nquic_packet_number:t(), [
     {nquic_packet_number:t(), nquic_packet_number:t()}
