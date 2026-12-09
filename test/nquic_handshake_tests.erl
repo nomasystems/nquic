@@ -6,6 +6,10 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -include("nquic_frame.hrl").
+build_initial_frames_test() ->
+    Frames = nquic_handshake:build_initial_frames(<<"hello">>),
+    ?assertMatch([#crypto{offset = 0, data = <<"hello">>}], Frames).
+
 derive_initial_keys_test() ->
     DCID = <<1, 2, 3, 4, 5, 6, 7, 8>>,
     Keys = nquic_handshake:derive_initial_keys(DCID),
@@ -43,7 +47,3 @@ install_handshake_keys_test() ->
     Result = nquic_handshake:install_handshake_keys(Keys, Existing),
     ?assert(maps:is_key(handshake, Result)),
     ?assert(maps:is_key(initial, Result)).
-
-build_initial_frames_test() ->
-    Frames = nquic_handshake:build_initial_frames(<<"hello">>),
-    ?assertMatch([#crypto{offset = 0, data = <<"hello">>}], Frames).

@@ -23,7 +23,6 @@ excludes those periods (Section 4.2).
     init/0,
     init/1,
     on_congestion_event/4,
-
     on_idle_reset/1,
     on_packet_acked/4,
     on_packet_sent/3,

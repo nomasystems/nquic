@@ -4,6 +4,39 @@
 %%%-----------------------------------------------------------------------------
 %% LISTENER-WIDE COUNTERS
 %%%-----------------------------------------------------------------------------
+accept_queue_depth_can_track_negative_delta_test() ->
+    M = nquic_metrics:new(),
+    ok = nquic_metrics:add(M, accept_queue_depth, 5),
+    ok = nquic_metrics:add(M, accept_queue_depth, -2),
+    ?assertEqual(3, nquic_metrics:get(M, accept_queue_depth)),
+    ok = nquic_metrics:destroy(M).
+
+destroy_drops_info_table_test() ->
+    M = nquic_metrics:new(),
+    T = nquic_metrics:info_table(M),
+    ?assert(is_reference(T) orelse is_atom(T) orelse is_integer(T)),
+    ?assertNotEqual(undefined, ets:info(T)),
+    ok = nquic_metrics:destroy(M),
+    ?assertEqual(undefined, ets:info(T)).
+
+handshakes_inflight_can_decrement_test() ->
+    M = nquic_metrics:new(),
+    ok = nquic_metrics:inc(M, handshakes_inflight),
+    ok = nquic_metrics:inc(M, handshakes_inflight),
+    ok = nquic_metrics:add(M, handshakes_inflight, -1),
+    ?assertEqual(1, nquic_metrics:get(M, handshakes_inflight)),
+    ok = nquic_metrics:destroy(M).
+
+inc_and_add_visible_in_snapshot_test() ->
+    M = nquic_metrics:new(),
+    ok = nquic_metrics:inc(M, packets_in),
+    ok = nquic_metrics:inc(M, packets_in),
+    ok = nquic_metrics:add(M, packets_in, 8),
+    ok = nquic_metrics:inc(M, conns_established),
+    Snap = nquic_metrics:snapshot(M),
+    ?assertEqual(10, maps:get(packets_in, Snap)),
+    ?assertEqual(1, maps:get(conns_established, Snap)),
+    ok = nquic_metrics:destroy(M).
 
 new_snapshot_defaults_zero_test() ->
     M = nquic_metrics:new(),
@@ -21,43 +54,20 @@ new_snapshot_defaults_zero_test() ->
     ?assert(maps:get(uptime_ms, Snap) >= 0),
     ok = nquic_metrics:destroy(M).
 
-inc_and_add_visible_in_snapshot_test() ->
-    M = nquic_metrics:new(),
-    ok = nquic_metrics:inc(M, packets_in),
-    ok = nquic_metrics:inc(M, packets_in),
-    ok = nquic_metrics:add(M, packets_in, 8),
-    ok = nquic_metrics:inc(M, conns_established),
-    Snap = nquic_metrics:snapshot(M),
-    ?assertEqual(10, maps:get(packets_in, Snap)),
-    ?assertEqual(1, maps:get(conns_established, Snap)),
-    ok = nquic_metrics:destroy(M).
-
-handshakes_inflight_can_decrement_test() ->
-    M = nquic_metrics:new(),
-    ok = nquic_metrics:inc(M, handshakes_inflight),
-    ok = nquic_metrics:inc(M, handshakes_inflight),
-    ok = nquic_metrics:add(M, handshakes_inflight, -1),
-    ?assertEqual(1, nquic_metrics:get(M, handshakes_inflight)),
-    ok = nquic_metrics:destroy(M).
-
-accept_queue_depth_can_track_negative_delta_test() ->
-    M = nquic_metrics:new(),
-    ok = nquic_metrics:add(M, accept_queue_depth, 5),
-    ok = nquic_metrics:add(M, accept_queue_depth, -2),
-    ?assertEqual(3, nquic_metrics:get(M, accept_queue_depth)),
-    ok = nquic_metrics:destroy(M).
-
-destroy_drops_info_table_test() ->
-    M = nquic_metrics:new(),
-    T = nquic_metrics:info_table(M),
-    ?assert(is_reference(T) orelse is_atom(T) orelse is_integer(T)),
-    ?assertNotEqual(undefined, ets:info(T)),
-    ok = nquic_metrics:destroy(M),
-    ?assertEqual(undefined, ets:info(T)).
-
 %%%-----------------------------------------------------------------------------
 %% PER-CONN INFO ROWS
 %%%-----------------------------------------------------------------------------
+conn_counters_bump_and_read_test() ->
+    C = nquic_metrics:new_conn_counters(),
+    ok = nquic_metrics:inc_bytes_in(C, 1200),
+    ok = nquic_metrics:inc_bytes_in(C, 300),
+    ok = nquic_metrics:inc_bytes_out(C, 700),
+    ok = nquic_metrics:touch_last_packet(C, 5_000_000),
+    Read = nquic_metrics:read_conn_counters(C),
+    ?assertEqual(1500, maps:get(bytes_in, Read)),
+    ?assertEqual(700, maps:get(bytes_out, Read)),
+    ?assertEqual(5_000_000, maps:get(last_packet_us, Read)),
+    ?assertEqual(0, maps:get(dropped_in, Read)).
 
 insert_lookup_delete_row_test() ->
     M = nquic_metrics:new(),
@@ -86,22 +96,9 @@ update_state_test() ->
     ok = nquic_metrics:update_state(M, <<"unknown">>, draining),
     ok = nquic_metrics:destroy(M).
 
-conn_counters_bump_and_read_test() ->
-    C = nquic_metrics:new_conn_counters(),
-    ok = nquic_metrics:inc_bytes_in(C, 1200),
-    ok = nquic_metrics:inc_bytes_in(C, 300),
-    ok = nquic_metrics:inc_bytes_out(C, 700),
-    ok = nquic_metrics:touch_last_packet(C, 5_000_000),
-    Read = nquic_metrics:read_conn_counters(C),
-    ?assertEqual(1500, maps:get(bytes_in, Read)),
-    ?assertEqual(700, maps:get(bytes_out, Read)),
-    ?assertEqual(5_000_000, maps:get(last_packet_us, Read)),
-    ?assertEqual(0, maps:get(dropped_in, Read)).
-
 %%%-----------------------------------------------------------------------------
 %% RCVBUF SAMPLING
 %%%-----------------------------------------------------------------------------
-
 rcvbuf_errs_baseline_is_consistent_test() ->
     M1 = nquic_metrics:new(),
     M2 = nquic_metrics:new(),

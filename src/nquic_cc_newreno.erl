@@ -17,7 +17,6 @@ loss reduction factor of 0.5. Initial window follows RFC 9002 Section 7.2:
     get_ssthresh/1,
     init/0,
     on_congestion_event/4,
-
     on_idle_reset/1,
     on_packet_acked/4,
     on_packet_sent/3,

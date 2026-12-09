@@ -9,20 +9,11 @@
 -behaviour(gen_statem).
 
 -export([start/0, start_link/0]).
--export([init/1, callback_mode/0, terminate/3]).
+-export([callback_mode/0, init/1, terminate/3]).
 -export([idle/3]).
-
-start() ->
-    gen_statem:start(?MODULE, [], []).
-
-start_link() ->
-    gen_statem:start_link(?MODULE, [], []).
 
 callback_mode() ->
     state_functions.
-
-init(_) ->
-    {ok, idle, undefined}.
 
 idle({call, From}, _Request, Data) ->
     {keep_state, Data, [{reply, From, ok}]};
@@ -30,6 +21,15 @@ idle(cast, _Msg, Data) ->
     {keep_state, Data};
 idle(info, _Msg, Data) ->
     {keep_state, Data}.
+
+init(_) ->
+    {ok, idle, undefined}.
+
+start() ->
+    gen_statem:start(?MODULE, [], []).
+
+start_link() ->
+    gen_statem:start_link(?MODULE, [], []).
 
 terminate(_Reason, _State, _Data) ->
     ok.

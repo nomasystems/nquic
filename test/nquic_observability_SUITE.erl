@@ -16,32 +16,19 @@ all() ->
         metrics_unknown_listener_returns_error_test
     ].
 
+end_per_suite(_Config) ->
+    ssl:stop(),
+    ok.
+
 init_per_suite(Config) ->
     ssl:start(),
     application:ensure_all_started(crypto),
     ok = nquic_test_util:ensure_test_certs(conf_dir()),
     Config.
 
-end_per_suite(_Config) ->
-    ssl:stop(),
-    ok.
-
 %%%-----------------------------------------------------------------------------
 %% TESTS
 %%%-----------------------------------------------------------------------------
-
-metrics_initial_snapshot_test(_Config) ->
-    {ok, Listener} = start_listener(),
-    {ok, M0} = nquic:metrics(Listener),
-    ?assertEqual(0, maps:get(packets_in, M0)),
-    ?assertEqual(0, maps:get(conns_established, M0)),
-    ?assertEqual(0, maps:get(handshakes_inflight, M0)),
-    ?assertEqual(0, maps:get(accept_queue_depth, M0)),
-    ?assert(is_integer(maps:get(uptime_ms, M0))),
-    ?assert(maps:get(uptime_ms, M0) >= 0),
-    stop_listener(Listener),
-    ok.
-
 metrics_counts_traffic_test(_Config) ->
     {ok, Listener} = start_listener(),
     {ok, Port} = nquic:get_port(Listener),
@@ -67,6 +54,18 @@ metrics_counts_traffic_test(_Config) ->
     ?assertEqual(0, maps:get(packets_dropped_mailbox, M)),
     try_ignore(fun() -> nquic_ctx_driver:close(ClientDrv) end),
     try_ignore(fun() -> nquic_ctx_driver:close(ServerDrv) end),
+    stop_listener(Listener),
+    ok.
+
+metrics_initial_snapshot_test(_Config) ->
+    {ok, Listener} = start_listener(),
+    {ok, M0} = nquic:metrics(Listener),
+    ?assertEqual(0, maps:get(packets_in, M0)),
+    ?assertEqual(0, maps:get(conns_established, M0)),
+    ?assertEqual(0, maps:get(handshakes_inflight, M0)),
+    ?assertEqual(0, maps:get(accept_queue_depth, M0)),
+    ?assert(is_integer(maps:get(uptime_ms, M0))),
+    ?assert(maps:get(uptime_ms, M0) >= 0),
     stop_listener(Listener),
     ok.
 
@@ -99,6 +98,24 @@ metrics_unknown_listener_returns_error_test(_Config) ->
 %%%-----------------------------------------------------------------------------
 %% HELPERS
 %%%-----------------------------------------------------------------------------
+accept_drv(Listener) ->
+    nquic_ctx_driver:accept(Listener, #{timeout => 5000}).
+
+conf_dir() ->
+    SrcFile = code:which(?MODULE),
+    ProjectRoot = find_project_root(filename:dirname(SrcFile)),
+    filename:join([ProjectRoot, "test", "conf"]).
+
+connect_drv(Port) ->
+    nquic_ctx_driver:connect(
+        "127.0.0.1", Port, #{tls => #{alpn => [<<"h3">>], verify => verify_none}, timeout => 5000}
+    ).
+
+find_project_root(Dir) ->
+    case filelib:is_file(filename:join(Dir, "rebar.config")) of
+        true -> Dir;
+        false -> find_project_root(filename:dirname(Dir))
+    end.
 
 start_listener() ->
     ConfDir = conf_dir(),
@@ -117,13 +134,12 @@ stop_listener(Listener) ->
     try_ignore(fun() -> nquic:stop_listener(Listener) end),
     ok.
 
-connect_drv(Port) ->
-    nquic_ctx_driver:connect(
-        "127.0.0.1", Port, #{tls => #{alpn => [<<"h3">>], verify => verify_none}, timeout => 5000}
-    ).
-
-accept_drv(Listener) ->
-    nquic_ctx_driver:accept(Listener, #{timeout => 5000}).
+try_ignore(Fun) ->
+    try
+        Fun()
+    catch
+        _:_ -> ok
+    end.
 
 wait_for(_Pred, RemainingMs) when RemainingMs =< 0 ->
     timeout;
@@ -135,22 +151,4 @@ wait_for(Pred, RemainingMs) ->
         _ ->
             timer:sleep(50),
             wait_for(Pred, RemainingMs - 50)
-    end.
-
-conf_dir() ->
-    SrcFile = code:which(?MODULE),
-    ProjectRoot = find_project_root(filename:dirname(SrcFile)),
-    filename:join([ProjectRoot, "test", "conf"]).
-
-find_project_root(Dir) ->
-    case filelib:is_file(filename:join(Dir, "rebar.config")) of
-        true -> Dir;
-        false -> find_project_root(filename:dirname(Dir))
-    end.
-
-try_ignore(Fun) ->
-    try
-        Fun()
-    catch
-        _:_ -> ok
     end.

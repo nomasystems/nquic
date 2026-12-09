@@ -589,14 +589,12 @@ connect(Host, Port, Opts) when is_map(Opts) ->
     congestion_control,
     slow_start
 ]).
-
 -define(FLOW_WINDOW_KEYS, [
     initial_max_data,
     initial_max_stream_data_bidi_local,
     initial_max_stream_data_bidi_remote,
     initial_max_stream_data_uni
 ]).
-
 -doc false.
 -spec await_client_export(pid(), reference(), timeout()) ->
     {ok, ctx()} | {error, error_reason()}.

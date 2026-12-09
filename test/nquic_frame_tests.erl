@@ -6,17 +6,6 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -include("nquic_frame.hrl").
-padding_test() ->
-    ?assertMatch({ok, #padding{}, <<>>}, nquic_frame:decode(nquic_frame:encode(#padding{}))).
-
-ping_test() ->
-    ?assertMatch({ok, #ping{}, <<>>}, nquic_frame:decode(nquic_frame:encode(#ping{}))).
-
-crypto_test() ->
-    Frame = #crypto{offset = 0, data = <<1, 2, 3>>},
-    Encoded = iolist_to_binary(nquic_frame:encode(Frame)),
-    ?assertMatch({ok, Frame, <<>>}, nquic_frame:decode(Encoded)).
-
 ack_test() ->
     Frame = #ack{
         largest_acknowledged = 100,
@@ -25,11 +14,6 @@ ack_test() ->
         ack_ranges = [#ack_range{gap = 1, length = 2}],
         ecn_counts = {1, 2, 3}
     },
-    Encoded = iolist_to_binary(nquic_frame:encode(Frame)),
-    ?assertMatch({ok, Frame, <<>>}, nquic_frame:decode(Encoded)).
-
-stream_test() ->
-    Frame = #stream{stream_id = 4, offset = 10, length = 3, data = <<7, 8, 9>>, fin = true},
     Encoded = iolist_to_binary(nquic_frame:encode(Frame)),
     ?assertMatch({ok, Frame, <<>>}, nquic_frame:decode(Encoded)).
 
@@ -43,14 +27,21 @@ connection_close_test() ->
     Encoded = iolist_to_binary(nquic_frame:encode(Frame)),
     ?assertMatch({ok, Frame, <<>>}, nquic_frame:decode(Encoded)).
 
-handshake_done_test() ->
-    ?assertMatch(
-        {ok, #handshake_done{}, <<>>},
-        nquic_frame:decode(nquic_frame:encode(#handshake_done{}))
+crypto_test() ->
+    Frame = #crypto{offset = 0, data = <<1, 2, 3>>},
+    Encoded = iolist_to_binary(nquic_frame:encode(Frame)),
+    ?assertMatch({ok, Frame, <<>>}, nquic_frame:decode(Encoded)).
+
+decode_new_connection_id_truncated_test() ->
+    ?assertEqual(
+        {error, incomplete_binary},
+        nquic_frame:decode(<<24, 1, 0, 99, 1, 2, 3>>)
     ).
 
-%% STREAM frame type-byte variants without an explicit length (data
-%% runs to end of packet) + NEW_CONNECTION_ID truncation.
+-doc """
+STREAM frame type-byte variants without an explicit length (data
+runs to end of packet) + NEW_CONNECTION_ID truncation.
+""".
 decode_stream_no_len_variants_test_() ->
     [
         ?_assertEqual(
@@ -103,8 +94,19 @@ decode_stream_no_len_variants_test_() ->
         )
     ].
 
-decode_new_connection_id_truncated_test() ->
-    ?assertEqual(
-        {error, incomplete_binary},
-        nquic_frame:decode(<<24, 1, 0, 99, 1, 2, 3>>)
+handshake_done_test() ->
+    ?assertMatch(
+        {ok, #handshake_done{}, <<>>},
+        nquic_frame:decode(nquic_frame:encode(#handshake_done{}))
     ).
+
+padding_test() ->
+    ?assertMatch({ok, #padding{}, <<>>}, nquic_frame:decode(nquic_frame:encode(#padding{}))).
+
+ping_test() ->
+    ?assertMatch({ok, #ping{}, <<>>}, nquic_frame:decode(nquic_frame:encode(#ping{}))).
+
+stream_test() ->
+    Frame = #stream{stream_id = 4, offset = 10, length = 3, data = <<7, 8, 9>>, fin = true},
+    Encoded = iolist_to_binary(nquic_frame:encode(Frame)),
+    ?assertMatch({ok, Frame, <<>>}, nquic_frame:decode(Encoded)).

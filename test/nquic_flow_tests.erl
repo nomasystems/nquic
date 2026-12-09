@@ -61,26 +61,6 @@ window_update_test() ->
 -define(WINDOW_BIDI_LOCAL, 8192).
 -define(WINDOW_BIDI_REMOTE, 4096).
 -define(WINDOW_UNI, 2048).
-
-stream_window_cases() ->
-    [
-        {peer_bidi, 0, ?WINDOW_BIDI_REMOTE},
-        {local_bidi, 1, ?WINDOW_BIDI_LOCAL},
-        {peer_uni, 2, ?WINDOW_UNI}
-    ].
-
-refresh_on_read_uses_stream_type_window_test_() ->
-    [
-        {atom_to_list(Name), ?_test(assert_refresh_on_read(StreamID, Window))}
-     || {Name, StreamID, Window} <- stream_window_cases()
-    ].
-
-stream_data_blocked_resends_stream_type_window_test_() ->
-    [
-        {atom_to_list(Name), ?_test(assert_resend_on_blocked(StreamID, Window))}
-     || {Name, StreamID, Window} <- stream_window_cases()
-    ].
-
 assert_refresh_on_read(StreamID, Window) ->
     Len = Window div 2 + 1,
     Frame = #stream{
@@ -102,6 +82,31 @@ assert_resend_on_blocked(StreamID, Window) ->
         max_stream_data_frames(State)
     ).
 
+header() ->
+    #short_header{dcid = <<>>, packet_number = 0}.
+
+max_stream_data_frames(#conn_state{flow = #conn_flow{pending_app_frames = Frames}}) ->
+    [F || F <- Frames, is_record(F, max_stream_data)].
+
+refresh_on_read_uses_stream_type_window_test_() ->
+    [
+        {atom_to_list(Name), ?_test(assert_refresh_on_read(StreamID, Window))}
+     || {Name, StreamID, Window} <- stream_window_cases()
+    ].
+
+stream_data_blocked_resends_stream_type_window_test_() ->
+    [
+        {atom_to_list(Name), ?_test(assert_resend_on_blocked(StreamID, Window))}
+     || {Name, StreamID, Window} <- stream_window_cases()
+    ].
+
+stream_window_cases() ->
+    [
+        {peer_bidi, 0, ?WINDOW_BIDI_REMOTE},
+        {local_bidi, 1, ?WINDOW_BIDI_LOCAL},
+        {peer_uni, 2, ?WINDOW_UNI}
+    ].
+
 window_state(StreamID) ->
     Local = #transport_params{
         initial_max_data = 1 bsl 20,
@@ -122,9 +127,3 @@ window_state(StreamID) ->
         Stream0, Conn, nquic_stream_manager:type(StreamID)
     ),
     Conn#conn_state{streams_state = #conn_streams{streams = #{StreamID => Stream}}}.
-
-header() ->
-    #short_header{dcid = <<>>, packet_number = 0}.
-
-max_stream_data_frames(#conn_state{flow = #conn_flow{pending_app_frames = Frames}}) ->
-    [F || F <- Frames, is_record(F, max_stream_data)].

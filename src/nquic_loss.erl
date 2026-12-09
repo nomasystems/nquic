@@ -25,7 +25,6 @@ fires up to 2 ms late with its 1 ms resolution loses no credit.
 -include("nquic_transport.hrl").
 -export([
     detect_loss/4,
-
     get_ack_eliciting_frames/2,
     get_ack_eliciting_frames_by_packet/2,
     get_ack_eliciting_in_flight/1,
@@ -40,7 +39,6 @@ fires up to 2 ms late with its 1 ms resolution loses no credit.
     get_rtt_stats/1,
     get_sent_packet_numbers/1,
     get_sent_packets/1,
-
     has_ack_eliciting_in_flight/1,
     has_received_ack/2,
     init/0,
@@ -68,8 +66,6 @@ fires up to 2 ms late with its 1 ms resolution loses no credit.
 ]).
 
 -export_type([cc_opts/0, ecn_counts/0, loss_state/0, pacer_opts/0, path_stats/0, sent_packet/0]).
-
--type sent_packet() :: #sent_packet{}.
 
 -type ecn_counts() :: {non_neg_integer(), non_neg_integer(), non_neg_integer()}.
 
@@ -150,6 +146,8 @@ fires up to 2 ms late with its 1 ms resolution loses no credit.
     ecn_socket_dirty = false :: boolean(),
     pacer = #pacer_state{} :: pacer_state()
 }).
+-type sent_packet() :: #sent_packet{}.
+
 -type pacer_state() :: #pacer_state{}.
 
 -type loss_state() :: #loss_state{}.
@@ -466,10 +464,36 @@ get_sent_packets(#loss_state{sent_packets = AllSent}) ->
 has_ack_eliciting_in_flight(#loss_state{ack_eliciting_in_flight = N}) ->
     N > 0.
 
+-spec has_padding([nquic_frame:t()]) -> boolean().
+has_padding([]) -> false;
+has_padding([#padding{} | _]) -> true;
+has_padding([_ | T]) -> has_padding(T).
+
 -doc "Return true once an ACK acknowledged a packet sent in `Space`.".
 -spec has_received_ack(loss_state(), nquic_packet:space()) -> boolean().
 has_received_ack(#loss_state{largest_acked_packet = AllLargest}, Space) ->
     maps:is_key(Space, AllLargest).
+
+-spec idle_periods(
+    non_neg_integer() | undefined, non_neg_integer(), non_neg_integer(), nquic_rtt:rtt_state()
+) -> non_neg_integer().
+idle_periods(undefined, _TimeSent, _InFlight, _RTT) ->
+    0;
+idle_periods(_LastSend, _TimeSent, InFlight, _RTT) when InFlight > 0 ->
+    0;
+idle_periods(LastSend, TimeSent, _InFlight, RTT) ->
+    #{smoothed_rtt := SRTT, rttvar := RTTVar} = nquic_rtt:get(RTT),
+    (TimeSent - LastSend) div (SRTT + max(4 * RTTVar, ?K_GRANULARITY_US)).
+
+-spec idle_restart(nquic_cc:cc_state(), non_neg_integer()) -> nquic_cc:cc_state().
+idle_restart(CC, 0) ->
+    CC;
+idle_restart(CC, Periods) ->
+    CC1 = nquic_cc:on_idle_reset(CC),
+    case nquic_cc:get_cwnd(CC1) =:= nquic_cc:get_cwnd(CC) of
+        true -> CC1;
+        false -> idle_restart(CC1, Periods - 1)
+    end.
 
 -doc "Initialize loss detection state with default RTT and NewReno congestion control.".
 -spec init() -> loss_state().
@@ -514,11 +538,6 @@ init(Algorithm, Opts) ->
         pacer = Pacer
     }.
 
--spec has_padding([nquic_frame:t()]) -> boolean().
-has_padding([]) -> false;
-has_padding([#padding{} | _]) -> true;
-has_padding([_ | T]) -> has_padding(T).
-
 -doc """
 Whether `Frames` holds a frame other than ACK, PADDING or
 CONNECTION_CLOSE (RFC 9002 §2).
@@ -533,27 +552,6 @@ is_ack_eliciting([_ | _]) -> true.
 -doc "Check whether ECN is enabled for this connection.".
 -spec is_ecn_enabled(loss_state()) -> boolean().
 is_ecn_enabled(#loss_state{ecn_enabled = E}) -> E.
-
--spec idle_periods(
-    non_neg_integer() | undefined, non_neg_integer(), non_neg_integer(), nquic_rtt:rtt_state()
-) -> non_neg_integer().
-idle_periods(undefined, _TimeSent, _InFlight, _RTT) ->
-    0;
-idle_periods(_LastSend, _TimeSent, InFlight, _RTT) when InFlight > 0 ->
-    0;
-idle_periods(LastSend, TimeSent, _InFlight, RTT) ->
-    #{smoothed_rtt := SRTT, rttvar := RTTVar} = nquic_rtt:get(RTT),
-    (TimeSent - LastSend) div (SRTT + max(4 * RTTVar, ?K_GRANULARITY_US)).
-
--spec idle_restart(nquic_cc:cc_state(), non_neg_integer()) -> nquic_cc:cc_state().
-idle_restart(CC, 0) ->
-    CC;
-idle_restart(CC, Periods) ->
-    CC1 = nquic_cc:on_idle_reset(CC),
-    case nquic_cc:get_cwnd(CC1) =:= nquic_cc:get_cwnd(CC) of
-        true -> CC1;
-        false -> idle_restart(CC1, Periods - 1)
-    end.
 
 -spec is_persistent_congestion(
     [sent_packet()],
@@ -733,40 +731,6 @@ on_ack_received(State, Space, AckedRanges, AckDelay, Now, MaxAckDelayUs, ECNCoun
                 extract_frames(LostPackets)}
     end.
 
--spec on_packets_lost(loss_state(), [sent_packet()], non_neg_integer()) -> loss_state().
-on_packets_lost(State, [], _MaxAckDelayUs) ->
-    State;
-on_packets_lost(State, LostPackets, MaxAckDelayUs) ->
-    #loss_state{
-        cc_state = CC,
-        bytes_in_flight = InFlight,
-        rtt_state = RTT,
-        first_rtt_sample = FirstRttSample
-    } = State,
-    InFlightLost = [P || #sent_packet{in_flight = true} = P <- LostPackets],
-    LostBytes = lists:sum([Sz || #sent_packet{size = Sz} <- InFlightLost]),
-    {CC1, InFlight1} =
-        case LostBytes > 0 of
-            true ->
-                LatestSentTime = lists:max([T || #sent_packet{time_sent = T} <- InFlightLost]),
-                {
-                    nquic_cc:on_congestion_event(CC, LostBytes, InFlight, LatestSentTime),
-                    max(0, InFlight - LostBytes)
-                };
-            false ->
-                {CC, InFlight}
-        end,
-    CC2 =
-        case
-            is_persistent_congestion(
-                LostPackets, FirstRttSample, nquic_rtt:get(RTT), MaxAckDelayUs
-            )
-        of
-            true -> nquic_cc:on_persistent_congestion(CC1);
-            false -> CC1
-        end,
-    State#loss_state{cc_state = CC2, bytes_in_flight = InFlight1}.
-
 -doc "Record a sent packet in the given packet number space.".
 -spec on_packet_sent(
     loss_state(),
@@ -829,6 +793,40 @@ on_packet_sent(State, Space, PN, Frames, TimeSent, Size) ->
         last_send_time = TimeSent,
         pacer = NewPacer
     }.
+
+-spec on_packets_lost(loss_state(), [sent_packet()], non_neg_integer()) -> loss_state().
+on_packets_lost(State, [], _MaxAckDelayUs) ->
+    State;
+on_packets_lost(State, LostPackets, MaxAckDelayUs) ->
+    #loss_state{
+        cc_state = CC,
+        bytes_in_flight = InFlight,
+        rtt_state = RTT,
+        first_rtt_sample = FirstRttSample
+    } = State,
+    InFlightLost = [P || #sent_packet{in_flight = true} = P <- LostPackets],
+    LostBytes = lists:sum([Sz || #sent_packet{size = Sz} <- InFlightLost]),
+    {CC1, InFlight1} =
+        case LostBytes > 0 of
+            true ->
+                LatestSentTime = lists:max([T || #sent_packet{time_sent = T} <- InFlightLost]),
+                {
+                    nquic_cc:on_congestion_event(CC, LostBytes, InFlight, LatestSentTime),
+                    max(0, InFlight - LostBytes)
+                };
+            false ->
+                {CC, InFlight}
+        end,
+    CC2 =
+        case
+            is_persistent_congestion(
+                LostPackets, FirstRttSample, nquic_rtt:get(RTT), MaxAckDelayUs
+            )
+        of
+            true -> nquic_cc:on_persistent_congestion(CC1);
+            false -> CC1
+        end,
+    State#loss_state{cc_state = CC2, bytes_in_flight = InFlight1}.
 
 -doc "Increment the PTO count after a probe timeout fires.".
 -spec on_pto(loss_state()) -> loss_state().
@@ -1089,11 +1087,6 @@ path_stats(#loss_state{} = S) ->
 reset_pto_count(State) ->
     State#loss_state{pto_count = 0}.
 
--doc "Set the PTO count, the exponent of the PTO backoff.".
--spec set_pto_count(loss_state(), non_neg_integer()) -> loss_state().
-set_pto_count(State, Count) ->
-    State#loss_state{pto_count = Count}.
-
 -doc "Enable or disable ECN for this connection.".
 -spec set_ecn_enabled(loss_state(), boolean()) -> loss_state().
 set_ecn_enabled(State, E) -> State#loss_state{ecn_enabled = E}.
@@ -1104,6 +1097,11 @@ set_max_datagram_size(State, MaxSize) when MaxSize >= ?MIN_UDP_PAYLOAD_SIZE ->
     #loss_state{cc_state = CC} = State,
     NewCC = nquic_cc:set_max_datagram_size(CC, MaxSize),
     State#loss_state{cc_state = NewCC}.
+
+-doc "Set the PTO count, the exponent of the PTO backoff.".
+-spec set_pto_count(loss_state(), non_neg_integer()) -> loss_state().
+set_pto_count(State, Count) ->
+    State#loss_state{pto_count = Count}.
 
 -spec slow_start_mode(nquic_cc:cc_state()) -> standard | hystart_plus_plus | undefined.
 slow_start_mode({nquic_cc_cubic, S}) ->

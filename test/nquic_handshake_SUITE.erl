@@ -7,29 +7,42 @@
 -include_lib("eunit/include/eunit.hrl").
 -include("nquic_frame.hrl").
 -include("nquic_packet.hrl").
--export([all/0, init_per_suite/1, end_per_suite/1]).
--export([server_handshake_flight_test/1, full_handshake_test/1]).
+-export([all/0, end_per_suite/1, init_per_suite/1]).
+-export([full_handshake_test/1, server_handshake_flight_test/1]).
 
 all() -> [server_handshake_flight_test, full_handshake_test].
-
-init_per_suite(Config) ->
-    ssl:start(),
-    application:ensure_all_started(crypto),
-    ok = nquic_test_util:ensure_test_certs(conf_dir()),
-    Config.
-
-end_per_suite(_Config) ->
-    ok.
 
 conf_dir() ->
     SrcFile = code:which(?MODULE),
     ProjectRoot = find_project_root(filename:dirname(SrcFile)),
     filename:join([ProjectRoot, "test", "conf"]).
 
+end_per_suite(_Config) ->
+    ok.
+
 find_project_root(Dir) ->
     case filelib:is_file(filename:join(Dir, "rebar.config")) of
         true -> Dir;
         false -> find_project_root(filename:dirname(Dir))
+    end.
+
+find_share_entry(<<Group:16, KLen:16, Key:KLen/binary, Rest/binary>>) ->
+    case Group of
+        16#001d -> Key;
+        _ -> find_share_entry(Rest)
+    end;
+find_share_entry(<<>>) ->
+    throw(share_not_found).
+
+find_share_in_ext(<<>>) ->
+    throw(share_not_found);
+find_share_in_ext(<<Type:16, Len:16, Val:Len/binary, Rest/binary>>) ->
+    case Type of
+        16#0033 ->
+            <<_VecLen:16, Shares/binary>> = Val,
+            find_share_entry(Shares);
+        _ ->
+            find_share_in_ext(Rest)
     end.
 
 full_handshake_test(_Config) ->
@@ -67,11 +80,50 @@ full_handshake_test(_Config) ->
     _ = nquic_socket:close(ClientSock),
     ok.
 
-wait_export(Pid, Timeout) ->
-    receive
-        {nquic_conn_export, Pid, {ok, _State, _Socket, undefined}} -> ok
-    after Timeout ->
-        ct:fail({export_timeout, Pid})
+init_per_suite(Config) ->
+    ssl:start(),
+    application:ensure_all_started(crypto),
+    ok = nquic_test_util:ensure_test_certs(conf_dir()),
+    Config.
+
+make_server_hello(PubKey) ->
+    LegacyVer = <<3, 3>>,
+    Random = crypto:strong_rand_bytes(32),
+    CipherSuite = <<19, 1>>,
+    CompMethod = 0,
+    ExtVer = <<0, 43, 2, 3, 4>>,
+    KeyShareData = <<0, 29, 0, 32, PubKey/binary>>,
+    ExtKeyShare = <<0, 51, (byte_size(KeyShareData)):16, KeyShareData/binary>>,
+    Extensions = <<ExtVer/binary, ExtKeyShare/binary>>,
+    Body =
+        <<LegacyVer/binary, Random/binary, 32, (binary:copy(<<0>>, 32))/binary, CipherSuite/binary,
+            CompMethod, (byte_size(Extensions)):16, Extensions/binary>>,
+    Header = <<2, (byte_size(Body)):24>>,
+    <<Header/binary, Body/binary>>.
+
+parse_client_hello_share(ClientHello) ->
+    <<1, _Len:24, _Ver:2/binary, _Random:32/binary, Rest1/binary>> = ClientHello,
+    {_, Rest2} = parse_vec8(Rest1),
+    {_, Rest3} = parse_vec16(Rest2),
+    {_, Rest4} = parse_vec8(Rest3),
+    <<ExtLen:16, ExtData:ExtLen/binary>> = Rest4,
+    find_share_in_ext(ExtData).
+
+parse_vec16(<<Len:16, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
+
+parse_vec8(<<Len:8, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
+
+recv_with_retry(_Socket, 0) ->
+    {error, timeout};
+recv_with_retry(Socket, Retries) ->
+    case nquic_socket:recv_now(Socket) of
+        {ok, Result} ->
+            {ok, Result};
+        {select, _} ->
+            timer:sleep(100),
+            recv_with_retry(Socket, Retries - 1);
+        Error ->
+            Error
     end.
 
 server_handshake_flight_test(_Config) ->
@@ -181,60 +233,9 @@ server_handshake_flight_test(_Config) ->
 
     ok.
 
-recv_with_retry(_Socket, 0) ->
-    {error, timeout};
-recv_with_retry(Socket, Retries) ->
-    case nquic_socket:recv_now(Socket) of
-        {ok, Result} ->
-            {ok, Result};
-        {select, _} ->
-            timer:sleep(100),
-            recv_with_retry(Socket, Retries - 1);
-        Error ->
-            Error
+wait_export(Pid, Timeout) ->
+    receive
+        {nquic_conn_export, Pid, {ok, _State, _Socket, undefined}} -> ok
+    after Timeout ->
+        ct:fail({export_timeout, Pid})
     end.
-
-parse_client_hello_share(ClientHello) ->
-    <<1, _Len:24, _Ver:2/binary, _Random:32/binary, Rest1/binary>> = ClientHello,
-    {_, Rest2} = parse_vec8(Rest1),
-    {_, Rest3} = parse_vec16(Rest2),
-    {_, Rest4} = parse_vec8(Rest3),
-    <<ExtLen:16, ExtData:ExtLen/binary>> = Rest4,
-    find_share_in_ext(ExtData).
-
-find_share_in_ext(<<>>) ->
-    throw(share_not_found);
-find_share_in_ext(<<Type:16, Len:16, Val:Len/binary, Rest/binary>>) ->
-    case Type of
-        16#0033 ->
-            <<_VecLen:16, Shares/binary>> = Val,
-            find_share_entry(Shares);
-        _ ->
-            find_share_in_ext(Rest)
-    end.
-
-find_share_entry(<<Group:16, KLen:16, Key:KLen/binary, Rest/binary>>) ->
-    case Group of
-        16#001d -> Key;
-        _ -> find_share_entry(Rest)
-    end;
-find_share_entry(<<>>) ->
-    throw(share_not_found).
-
-parse_vec8(<<Len:8, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
-parse_vec16(<<Len:16, Data:Len/binary, Rest/binary>>) -> {Data, Rest}.
-
-make_server_hello(PubKey) ->
-    LegacyVer = <<3, 3>>,
-    Random = crypto:strong_rand_bytes(32),
-    CipherSuite = <<19, 1>>,
-    CompMethod = 0,
-    ExtVer = <<0, 43, 2, 3, 4>>,
-    KeyShareData = <<0, 29, 0, 32, PubKey/binary>>,
-    ExtKeyShare = <<0, 51, (byte_size(KeyShareData)):16, KeyShareData/binary>>,
-    Extensions = <<ExtVer/binary, ExtKeyShare/binary>>,
-    Body =
-        <<LegacyVer/binary, Random/binary, 32, (binary:copy(<<0>>, 32))/binary, CipherSuite/binary,
-            CompMethod, (byte_size(Extensions)):16, Extensions/binary>>,
-    Header = <<2, (byte_size(Body)):24>>,
-    <<Header/binary, Body/binary>>.

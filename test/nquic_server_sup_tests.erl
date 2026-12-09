@@ -11,20 +11,6 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
-partitions_sup_starts_n_partitions_test() ->
-    Dispatch = nquic_dispatch:new(),
-    {ok, Sup} = nquic_partitions_sup:start_link(Dispatch),
-    try
-        N = erlang:system_info(schedulers_online),
-        Children = supervisor:which_children(Sup),
-        ?assertEqual(N, length(Children)),
-        Pids = [Pid || {_, Pid, _, _} <- Children, is_pid(Pid)],
-        ?assertEqual(N, length(Pids)),
-        ?assertEqual(N, length(lists:usort(Pids)))
-    after
-        cleanup(Sup, Dispatch)
-    end.
-
 each_partition_publishes_itself_to_dispatch_test() ->
     Dispatch = nquic_dispatch:new(),
     {ok, Sup} = nquic_partitions_sup:start_link(Dispatch),
@@ -40,19 +26,6 @@ each_partition_publishes_itself_to_dispatch_test() ->
             Children
         ),
         ?assertEqual(N, length(Children))
-    after
-        cleanup(Sup, Dispatch)
-    end.
-
-start_conn_child_routes_via_partition_test() ->
-    Dispatch = nquic_dispatch:new(),
-    {ok, Sup} = nquic_partitions_sup:start_link(Dispatch),
-    try
-        DCID = <<"dcid-routed-to-partition">>,
-        %% Without a real conn_statem child spec wired in we expect a
-        %% start failure, but the routing must reach a live partition.
-        Result = nquic_dispatch:start_conn_child(Dispatch, DCID, #{}),
-        ?assertMatch({error, _}, Result)
     after
         cleanup(Sup, Dispatch)
     end.
@@ -86,10 +59,34 @@ partition_crash_is_restarted_with_fresh_pid_test() ->
         cleanup(Sup, Dispatch)
     end.
 
-%%%-----------------------------------------------------------------------------
-%% Helpers
-%%%-----------------------------------------------------------------------------
+partitions_sup_starts_n_partitions_test() ->
+    Dispatch = nquic_dispatch:new(),
+    {ok, Sup} = nquic_partitions_sup:start_link(Dispatch),
+    try
+        N = erlang:system_info(schedulers_online),
+        Children = supervisor:which_children(Sup),
+        ?assertEqual(N, length(Children)),
+        Pids = [Pid || {_, Pid, _, _} <- Children, is_pid(Pid)],
+        ?assertEqual(N, length(Pids)),
+        ?assertEqual(N, length(lists:usort(Pids)))
+    after
+        cleanup(Sup, Dispatch)
+    end.
 
+start_conn_child_routes_via_partition_test() ->
+    Dispatch = nquic_dispatch:new(),
+    {ok, Sup} = nquic_partitions_sup:start_link(Dispatch),
+    try
+        DCID = <<"dcid-routed-to-partition">>,
+        Result = nquic_dispatch:start_conn_child(Dispatch, DCID, #{}),
+        ?assertMatch({error, _}, Result)
+    after
+        cleanup(Sup, Dispatch)
+    end.
+
+%%%-----------------------------------------------------------------------------
+%% HELPERS
+%%%-----------------------------------------------------------------------------
 cleanup(Sup, Dispatch) ->
     unlink(Sup),
     try

@@ -7,40 +7,14 @@
 
 -define(NAME, nquic_session_cache_test).
 
-setup_() ->
-    nquic_session_cache:stop(?NAME),
-    {ok, _} = nquic_session_cache:start_link(?NAME, #{sweep_ms => 60_000}),
-    ok.
-
-teardown_() ->
-    nquic_session_cache:stop(?NAME).
-
-store_lookup_test() ->
+clear_test() ->
     setup_(),
     try
-        Ticket = #{psk => <<1:256>>, cipher => aes_128_gcm, lifetime => 3600},
-        ok = nquic_session_cache:store(?NAME, "localhost", 4433, Ticket),
-        {ok, Retrieved} = nquic_session_cache:lookup(?NAME, "localhost", 4433),
-        ?assertEqual(Ticket, Retrieved)
-    after
-        teardown_()
-    end.
-
-lookup_missing_test() ->
-    setup_(),
-    try
-        ?assertEqual({error, not_found}, nquic_session_cache:lookup(?NAME, "unknown", 9999))
-    after
-        teardown_()
-    end.
-
-lookup_expired_test() ->
-    setup_(),
-    try
-        Ticket = #{psk => <<1:256>>, cipher => aes_128_gcm, lifetime => 0},
-        ok = nquic_session_cache:store(?NAME, "localhost", 4433, Ticket),
-        timer:sleep(1100),
-        ?assertEqual({error, not_found}, nquic_session_cache:lookup(?NAME, "localhost", 4433))
+        ok = nquic_session_cache:store(?NAME, "a", 1, #{lifetime => 3600}),
+        ok = nquic_session_cache:store(?NAME, "b", 2, #{lifetime => 3600}),
+        ?assert(nquic_session_cache:size(?NAME) >= 2),
+        nquic_session_cache:clear(?NAME),
+        ?assertEqual(0, nquic_session_cache:size(?NAME))
     after
         teardown_()
     end.
@@ -56,44 +30,25 @@ delete_test() ->
         teardown_()
     end.
 
-clear_test() ->
-    setup_(),
-    try
-        ok = nquic_session_cache:store(?NAME, "a", 1, #{lifetime => 3600}),
-        ok = nquic_session_cache:store(?NAME, "b", 2, #{lifetime => 3600}),
-        ?assert(nquic_session_cache:size(?NAME) >= 2),
-        nquic_session_cache:clear(?NAME),
-        ?assertEqual(0, nquic_session_cache:size(?NAME))
-    after
-        teardown_()
-    end.
-
-overwrite_test() ->
-    setup_(),
-    try
-        T1 = #{psk => <<1:256>>, cipher => aes_128_gcm, lifetime => 3600},
-        T2 = #{psk => <<2:256>>, cipher => aes_256_gcm, lifetime => 3600},
-        ok = nquic_session_cache:store(?NAME, "localhost", 4433, T1),
-        ok = nquic_session_cache:store(?NAME, "localhost", 4433, T2),
-        {ok, Retrieved} = nquic_session_cache:lookup(?NAME, "localhost", 4433),
-        ?assertEqual(T2, Retrieved),
-        ?assertEqual(1, nquic_session_cache:size(?NAME))
-    after
-        teardown_()
-    end.
-
 fails_loud_when_not_started_test() ->
     nquic_session_cache:stop(?NAME),
     ?assertError(badarg, nquic_session_cache:lookup(?NAME, "localhost", 4433)).
 
-sweep_test() ->
-    nquic_session_cache:stop(?NAME),
-    {ok, _} = nquic_session_cache:start_link(?NAME, #{sweep_ms => 50}),
+lookup_expired_test() ->
+    setup_(),
     try
-        ok = nquic_session_cache:store(?NAME, "a", 1, #{lifetime => 0}),
-        ?assertEqual(1, nquic_session_cache:size(?NAME)),
-        timer:sleep(150),
-        ?assertEqual(0, nquic_session_cache:size(?NAME))
+        Ticket = #{psk => <<1:256>>, cipher => aes_128_gcm, lifetime => 0},
+        ok = nquic_session_cache:store(?NAME, "localhost", 4433, Ticket),
+        timer:sleep(1100),
+        ?assertEqual({error, not_found}, nquic_session_cache:lookup(?NAME, "localhost", 4433))
+    after
+        teardown_()
+    end.
+
+lookup_missing_test() ->
+    setup_(),
+    try
+        ?assertEqual({error, not_found}, nquic_session_cache:lookup(?NAME, "unknown", 9999))
     after
         teardown_()
     end.
@@ -116,3 +71,48 @@ multiple_instances_test() ->
         nquic_session_cache:stop(A),
         nquic_session_cache:stop(B)
     end.
+
+overwrite_test() ->
+    setup_(),
+    try
+        T1 = #{psk => <<1:256>>, cipher => aes_128_gcm, lifetime => 3600},
+        T2 = #{psk => <<2:256>>, cipher => aes_256_gcm, lifetime => 3600},
+        ok = nquic_session_cache:store(?NAME, "localhost", 4433, T1),
+        ok = nquic_session_cache:store(?NAME, "localhost", 4433, T2),
+        {ok, Retrieved} = nquic_session_cache:lookup(?NAME, "localhost", 4433),
+        ?assertEqual(T2, Retrieved),
+        ?assertEqual(1, nquic_session_cache:size(?NAME))
+    after
+        teardown_()
+    end.
+
+setup_() ->
+    nquic_session_cache:stop(?NAME),
+    {ok, _} = nquic_session_cache:start_link(?NAME, #{sweep_ms => 60_000}),
+    ok.
+
+store_lookup_test() ->
+    setup_(),
+    try
+        Ticket = #{psk => <<1:256>>, cipher => aes_128_gcm, lifetime => 3600},
+        ok = nquic_session_cache:store(?NAME, "localhost", 4433, Ticket),
+        {ok, Retrieved} = nquic_session_cache:lookup(?NAME, "localhost", 4433),
+        ?assertEqual(Ticket, Retrieved)
+    after
+        teardown_()
+    end.
+
+sweep_test() ->
+    nquic_session_cache:stop(?NAME),
+    {ok, _} = nquic_session_cache:start_link(?NAME, #{sweep_ms => 50}),
+    try
+        ok = nquic_session_cache:store(?NAME, "a", 1, #{lifetime => 0}),
+        ?assertEqual(1, nquic_session_cache:size(?NAME)),
+        timer:sleep(150),
+        ?assertEqual(0, nquic_session_cache:size(?NAME))
+    after
+        teardown_()
+    end.
+
+teardown_() ->
+    nquic_session_cache:stop(?NAME).

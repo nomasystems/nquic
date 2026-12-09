@@ -17,8 +17,6 @@ connection ID management, and more.
     flow_window_key/0, flow_windows/0, params/0, preferred_address/0, version_information/0
 ]).
 
--type params() :: #transport_params{}.
-
 -type flow_window_key() ::
     initial_max_data
     | initial_max_stream_data_bidi_local
@@ -63,6 +61,24 @@ connection ID management, and more.
 -define(DEFAULT_ACK_DELAY_EXPONENT, 3).
 -define(DEFAULT_MAX_ACK_DELAY_MS, 25).
 -define(DEFAULT_ACTIVE_CID_LIMIT, 2).
+-type params() :: #transport_params{}.
+
+-spec absent_params() -> params().
+absent_params() ->
+    #transport_params{
+        max_idle_timeout = 0,
+        max_udp_payload_size = ?DEFAULT_MAX_UDP_PAYLOAD_SIZE,
+        initial_max_data = 0,
+        initial_max_stream_data_bidi_local = 0,
+        initial_max_stream_data_bidi_remote = 0,
+        initial_max_stream_data_uni = 0,
+        initial_max_streams_bidi = 0,
+        initial_max_streams_uni = 0,
+        ack_delay_exponent = ?DEFAULT_ACK_DELAY_EXPONENT,
+        max_ack_delay = ?DEFAULT_MAX_ACK_DELAY_MS,
+        disable_active_migration = false,
+        active_connection_id_limit = ?DEFAULT_ACTIVE_CID_LIMIT
+    }.
 
 -spec apply_param(non_neg_integer(), binary(), params(), client | server) ->
     {ok, params()} | {error, term()}.
@@ -162,23 +178,6 @@ decode(Bin, SenderRole) ->
         Error ->
             Error
     end.
-
--spec absent_params() -> params().
-absent_params() ->
-    #transport_params{
-        max_idle_timeout = 0,
-        max_udp_payload_size = ?DEFAULT_MAX_UDP_PAYLOAD_SIZE,
-        initial_max_data = 0,
-        initial_max_stream_data_bidi_local = 0,
-        initial_max_stream_data_bidi_remote = 0,
-        initial_max_stream_data_uni = 0,
-        initial_max_streams_bidi = 0,
-        initial_max_streams_uni = 0,
-        ack_delay_exponent = ?DEFAULT_ACK_DELAY_EXPONENT,
-        max_ack_delay = ?DEFAULT_MAX_ACK_DELAY_MS,
-        disable_active_migration = false,
-        active_connection_id_limit = ?DEFAULT_ACTIVE_CID_LIMIT
-    }.
 
 -spec decode_loop(binary(), client | server, params(), #{non_neg_integer() => true}) ->
     {ok, params(), #{non_neg_integer() => true}} | {error, term()}.
@@ -319,6 +318,10 @@ encode_version_information(#{chosen_version := Chosen, other_versions := Others}
     Val = <<Chosen:32, OthersBin/binary>>,
     encode_tl(?PARAM_VERSION_INFORMATION, Val).
 
+-spec is_flow_window(term()) -> boolean().
+is_flow_window(Value) ->
+    is_integer(Value) andalso Value >= 0 andalso Value =< ?VARINT_MAX.
+
 -spec parse_preferred_address(binary()) ->
     {ok, preferred_address()} | {error, nquic_error:any_reason()}.
 parse_preferred_address(<<
@@ -409,7 +412,3 @@ with_flow_windows(Windows, Params) ->
                 initial_max_stream_data_uni = maps:get(initial_max_stream_data_uni, Windows, Uni)
             }}
     end.
-
--spec is_flow_window(term()) -> boolean().
-is_flow_window(Value) ->
-    is_integer(Value) andalso Value >= 0 andalso Value =< ?VARINT_MAX.

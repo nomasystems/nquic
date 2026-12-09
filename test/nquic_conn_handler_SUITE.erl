@@ -21,36 +21,22 @@ all() ->
         verify_peer_handshake_test
     ].
 
+end_per_suite(_Config) ->
+    ssl:stop(),
+    ok.
+
+end_per_testcase(_TestCase, _Config) ->
+    ok.
+
 init_per_suite(Config) ->
     ssl:start(),
     application:ensure_all_started(crypto),
     ok = nquic_test_util:ensure_test_certs(conf_dir()),
     Config.
 
-end_per_suite(_Config) ->
-    ssl:stop(),
-    ok.
-
 init_per_testcase(_TestCase, Config) ->
     process_flag(trap_exit, true),
     Config.
-
-end_per_testcase(_TestCase, _Config) ->
-    ok.
-
-single_conn_handler_echo_test(_Config) ->
-    {ok, Listener} = start_listener_handler(0),
-    {ok, Port} = nquic:get_port(Listener),
-
-    ConnOpts = #{tls => #{alpn => [<<"h3">>], verify => verify_none}, timeout => 5000},
-    {ok, Drv} = nquic_ctx_driver:connect("127.0.0.1", Port, ConnOpts),
-
-    {ok, Sid} = nquic_ctx_driver:open_stream(Drv, #{type => bidi}),
-    ok = nquic_ctx_driver:send_fin(Drv, Sid, <<"hello-handler">>),
-    {ok, Data, fin} = recv_all(Drv, Sid, 5000),
-    ?assertEqual(<<"hello-handler">>, Data),
-
-    try_stop_drv_listener(Drv, Listener).
 
 multi_request_handler_echo_test(_Config) ->
     {ok, Listener} = start_listener_handler(0),
@@ -68,6 +54,26 @@ multi_request_handler_echo_test(_Config) ->
         end,
         lists:seq(1, 20)
     ),
+
+    try_stop_drv_listener(Drv, Listener).
+
+server_cert_der() ->
+    PemPath = filename:join(conf_dir(), "server.pem"),
+    {ok, Pem} = file:read_file(PemPath),
+    [{'Certificate', Der, not_encrypted} | _] = public_key:pem_decode(Pem),
+    Der.
+
+single_conn_handler_echo_test(_Config) ->
+    {ok, Listener} = start_listener_handler(0),
+    {ok, Port} = nquic:get_port(Listener),
+
+    ConnOpts = #{tls => #{alpn => [<<"h3">>], verify => verify_none}, timeout => 5000},
+    {ok, Drv} = nquic_ctx_driver:connect("127.0.0.1", Port, ConnOpts),
+
+    {ok, Sid} = nquic_ctx_driver:open_stream(Drv, #{type => bidi}),
+    ok = nquic_ctx_driver:send_fin(Drv, Sid, <<"hello-handler">>),
+    {ok, Data, fin} = recv_all(Drv, Sid, 5000),
+    ?assertEqual(<<"hello-handler">>, Data),
 
     try_stop_drv_listener(Drv, Listener).
 
@@ -93,13 +99,17 @@ verify_peer_handshake_test(_Config) ->
 
     try_stop_drv_listener(Drv, Listener).
 
-server_cert_der() ->
-    PemPath = filename:join(conf_dir(), "server.pem"),
-    {ok, Pem} = file:read_file(PemPath),
-    [{'Certificate', Der, not_encrypted} | _] = public_key:pem_decode(Pem),
-    Der.
-
 %%%-------------------------------------------------------------------
+conf_dir() ->
+    SrcFile = code:which(?MODULE),
+    ProjectRoot = find_project_root(filename:dirname(SrcFile)),
+    filename:join([ProjectRoot, "test", "conf"]).
+
+find_project_root(Dir) ->
+    case filelib:is_file(filename:join(Dir, "rebar.config")) of
+        true -> Dir;
+        false -> find_project_root(filename:dirname(Dir))
+    end.
 
 recv_all(Drv, StreamId, Timeout) ->
     recv_all_acc(Drv, StreamId, Timeout, <<>>).
@@ -134,15 +144,4 @@ try_stop_drv_listener(Drv, Listener) ->
         gen_server:stop(Listener)
     catch
         _:_ -> ok
-    end.
-
-conf_dir() ->
-    SrcFile = code:which(?MODULE),
-    ProjectRoot = find_project_root(filename:dirname(SrcFile)),
-    filename:join([ProjectRoot, "test", "conf"]).
-
-find_project_root(Dir) ->
-    case filelib:is_file(filename:join(Dir, "rebar.config")) of
-        true -> Dir;
-        false -> find_project_root(filename:dirname(Dir))
     end.

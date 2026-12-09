@@ -744,15 +744,6 @@ handle_ack_frame(
             {ok, [], State2}
     end.
 
--spec keep_client_initial_backoff(
-    client | server, nquic_packet:space(), nquic_loss:loss_state(), nquic_loss:loss_state()
-) -> nquic_loss:loss_state().
-keep_client_initial_backoff(Role, Space, Before, After) ->
-    case Role =:= client andalso Space =:= initial of
-        true -> nquic_loss:set_pto_count(After, nquic_loss:get_pto_count(Before));
-        false -> After
-    end.
-
 -spec handle_cid_frame(nquic_frame:t(), nquic_protocol:state()) ->
     {ok, [nquic_protocol:event()], nquic_protocol:state()}.
 handle_cid_frame(
@@ -1068,6 +1059,15 @@ handle_stream_data_frame(
             end;
         ok ->
             handle_stream_data_dispatch(StreamID, Offset, StreamData, Frame, Streams, State)
+    end.
+
+-spec keep_client_initial_backoff(
+    client | server, nquic_packet:space(), nquic_loss:loss_state(), nquic_loss:loss_state()
+) -> nquic_loss:loss_state().
+keep_client_initial_backoff(Role, Space, Before, After) ->
+    case Role =:= client andalso Space =:= initial of
+        true -> nquic_loss:set_pto_count(After, nquic_loss:get_pto_count(Before));
+        false -> After
     end.
 
 -spec on_path_validated(nquic_protocol:state()) ->

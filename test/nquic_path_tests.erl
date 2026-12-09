@@ -7,23 +7,13 @@
 
 -include("nquic_frame.hrl").
 -include("nquic_path.hrl").
-new_creates_path_state_test() ->
-    Peer = #{family => inet, addr => {127, 0, 0, 1}, port => 4433},
-    PS = nquic_path:new(Peer),
-    ?assertEqual(Peer, PS#path_state.peer),
-    ?assertEqual(undefined, PS#path_state.previous_peer),
-    ?assertEqual(undefined, PS#path_state.pending_challenge),
-    ?assert(PS#path_state.path_validated).
-
-new_undefined_peer_test() ->
-    PS = nquic_path:new(undefined),
-    ?assertEqual(undefined, PS#path_state.peer),
-    ?assert(PS#path_state.path_validated).
-
-detect_peer_change_same_address_test() ->
-    Peer = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
-    PS = nquic_path:new(Peer),
-    ?assertEqual(unchanged, nquic_path:detect_peer_change(PS, Peer)).
+detect_peer_change_ipv6_test() ->
+    Old = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => 4433},
+    New = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 2}, port => 4433},
+    PS = nquic_path:new(Old),
+    {changed, PS1} = nquic_path:detect_peer_change(PS, New),
+    ?assertEqual(New, PS1#path_state.peer),
+    ?assertEqual(Old, PS1#path_state.previous_peer).
 
 detect_peer_change_new_address_test() ->
     Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
@@ -35,6 +25,11 @@ detect_peer_change_new_address_test() ->
     ?assertNot(PS1#path_state.path_validated),
     ?assertEqual(0, PS1#path_state.new_path_bytes_sent),
     ?assertEqual(0, PS1#path_state.new_path_bytes_received).
+
+detect_peer_change_same_address_test() ->
+    Peer = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
+    PS = nquic_path:new(Peer),
+    ?assertEqual(unchanged, nquic_path:detect_peer_change(PS, Peer)).
 
 detect_peer_change_same_ip_different_port_test() ->
     Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
@@ -53,13 +48,15 @@ detect_peer_change_undefined_peer_test() ->
     ?assertEqual(undefined, PS1#path_state.previous_peer),
     ?assert(PS1#path_state.path_validated).
 
-detect_peer_change_ipv6_test() ->
-    Old = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => 4433},
-    New = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 2}, port => 4433},
+get_previous_peer_test() ->
+    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
+    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
     PS = nquic_path:new(Old),
-    {changed, PS1} = nquic_path:detect_peer_change(PS, New),
-    ?assertEqual(New, PS1#path_state.peer),
-    ?assertEqual(Old, PS1#path_state.previous_peer).
+    ?assertEqual(undefined, nquic_path:get_previous_peer(PS)),
+    {PS1, _} = nquic_path:initiate_validation(PS, New),
+    ?assertEqual(Old, nquic_path:get_previous_peer(PS1)),
+    {validated, PS2} = nquic_path:on_response(PS1, PS1#path_state.pending_challenge),
+    ?assertEqual(undefined, nquic_path:get_previous_peer(PS2)).
 
 initiate_validation_test() ->
     Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
@@ -73,6 +70,66 @@ initiate_validation_test() ->
     ?assertNot(PS1#path_state.path_validated),
     ?assertEqual(0, PS1#path_state.challenge_retries),
     ?assertNotEqual(0, PS1#path_state.challenge_sent_time).
+
+is_nat_rebinding_different_ip_test() ->
+    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
+    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
+    PS = nquic_path:new(Old),
+    {PS1, _} = nquic_path:initiate_validation(PS, New),
+    ?assertNot(nquic_path:is_nat_rebinding(PS1)).
+
+is_nat_rebinding_ipv6_test() ->
+    Old = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => 4433},
+    New = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => 5000},
+    PS = nquic_path:new(Old),
+    {PS1, _} = nquic_path:initiate_validation(PS, New),
+    ?assert(nquic_path:is_nat_rebinding(PS1)).
+
+is_nat_rebinding_no_previous_test() ->
+    PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
+    ?assertNot(nquic_path:is_nat_rebinding(PS)).
+
+is_nat_rebinding_same_ip_different_port_test() ->
+    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
+    New = #{family => inet, addr => {10, 0, 0, 1}, port => 6000},
+    PS = nquic_path:new(Old),
+    {PS1, _} = nquic_path:initiate_validation(PS, New),
+    ?assert(nquic_path:is_nat_rebinding(PS1)).
+
+is_nat_rebinding_undefined_peer_test() ->
+    PS = nquic_path:new(undefined),
+    ?assertNot(nquic_path:is_nat_rebinding(PS)).
+
+is_validated_test() ->
+    PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
+    ?assert(nquic_path:is_validated(PS)),
+    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
+    {PS1, _} = nquic_path:initiate_validation(PS, New),
+    ?assertNot(nquic_path:is_validated(PS1)),
+    {validated, PS2} = nquic_path:on_response(PS1, PS1#path_state.pending_challenge),
+    ?assert(nquic_path:is_validated(PS2)).
+
+is_validating_test() ->
+    PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
+    ?assertNot(nquic_path:is_validating(PS)),
+    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
+    {PS1, _} = nquic_path:initiate_validation(PS, New),
+    ?assert(nquic_path:is_validating(PS1)),
+    {validated, PS2} = nquic_path:on_response(PS1, PS1#path_state.pending_challenge),
+    ?assertNot(nquic_path:is_validating(PS2)).
+
+new_creates_path_state_test() ->
+    Peer = #{family => inet, addr => {127, 0, 0, 1}, port => 4433},
+    PS = nquic_path:new(Peer),
+    ?assertEqual(Peer, PS#path_state.peer),
+    ?assertEqual(undefined, PS#path_state.previous_peer),
+    ?assertEqual(undefined, PS#path_state.pending_challenge),
+    ?assert(PS#path_state.path_validated).
+
+new_undefined_peer_test() ->
+    PS = nquic_path:new(undefined),
+    ?assertEqual(undefined, PS#path_state.peer),
+    ?assert(PS#path_state.path_validated).
 
 on_response_match_test() ->
     Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
@@ -98,17 +155,6 @@ on_response_no_pending_test() ->
     PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
     {mismatch, _} = nquic_path:on_response(PS, <<1, 2, 3, 4, 5, 6, 7, 8>>).
 
-on_timeout_retry_test() ->
-    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
-    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
-    PS = nquic_path:new(Old),
-    {PS1, #path_challenge{data = C1}} = nquic_path:initiate_validation(PS, New),
-    {retry, PS2, #path_challenge{data = C2}} = nquic_path:on_timeout(PS1),
-    ?assertNotEqual(C1, C2),
-    ?assertEqual(1, PS2#path_state.challenge_retries),
-    ?assertEqual(New, PS2#path_state.peer),
-    ?assertNot(PS2#path_state.path_validated).
-
 on_timeout_exhausted_test() ->
     Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
     New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
@@ -123,23 +169,16 @@ on_timeout_exhausted_test() ->
     ?assertEqual(undefined, PS5#path_state.previous_peer),
     ?assertEqual(undefined, PS5#path_state.pending_challenge).
 
-is_validating_test() ->
-    PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
-    ?assertNot(nquic_path:is_validating(PS)),
+on_timeout_retry_test() ->
+    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
     New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
-    {PS1, _} = nquic_path:initiate_validation(PS, New),
-    ?assert(nquic_path:is_validating(PS1)),
-    {validated, PS2} = nquic_path:on_response(PS1, PS1#path_state.pending_challenge),
-    ?assertNot(nquic_path:is_validating(PS2)).
-
-is_validated_test() ->
-    PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
-    ?assert(nquic_path:is_validated(PS)),
-    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
-    {PS1, _} = nquic_path:initiate_validation(PS, New),
-    ?assertNot(nquic_path:is_validated(PS1)),
-    {validated, PS2} = nquic_path:on_response(PS1, PS1#path_state.pending_challenge),
-    ?assert(nquic_path:is_validated(PS2)).
+    PS = nquic_path:new(Old),
+    {PS1, #path_challenge{data = C1}} = nquic_path:initiate_validation(PS, New),
+    {retry, PS2, #path_challenge{data = C2}} = nquic_path:on_timeout(PS1),
+    ?assertNotEqual(C1, C2),
+    ?assertEqual(1, PS2#path_state.challenge_retries),
+    ?assertEqual(New, PS2#path_state.peer),
+    ?assertNot(PS2#path_state.path_validated).
 
 validation_clears_pending_test() ->
     Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
@@ -149,42 +188,3 @@ validation_clears_pending_test() ->
     ?assertNotEqual(undefined, PS1#path_state.pending_challenge),
     {validated, PS2} = nquic_path:on_response(PS1, C),
     ?assertEqual(undefined, PS2#path_state.pending_challenge).
-
-get_previous_peer_test() ->
-    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
-    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
-    PS = nquic_path:new(Old),
-    ?assertEqual(undefined, nquic_path:get_previous_peer(PS)),
-    {PS1, _} = nquic_path:initiate_validation(PS, New),
-    ?assertEqual(Old, nquic_path:get_previous_peer(PS1)),
-    {validated, PS2} = nquic_path:on_response(PS1, PS1#path_state.pending_challenge),
-    ?assertEqual(undefined, nquic_path:get_previous_peer(PS2)).
-
-is_nat_rebinding_same_ip_different_port_test() ->
-    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
-    New = #{family => inet, addr => {10, 0, 0, 1}, port => 6000},
-    PS = nquic_path:new(Old),
-    {PS1, _} = nquic_path:initiate_validation(PS, New),
-    ?assert(nquic_path:is_nat_rebinding(PS1)).
-
-is_nat_rebinding_different_ip_test() ->
-    Old = #{family => inet, addr => {10, 0, 0, 1}, port => 5000},
-    New = #{family => inet, addr => {10, 0, 0, 2}, port => 6000},
-    PS = nquic_path:new(Old),
-    {PS1, _} = nquic_path:initiate_validation(PS, New),
-    ?assertNot(nquic_path:is_nat_rebinding(PS1)).
-
-is_nat_rebinding_no_previous_test() ->
-    PS = nquic_path:new(#{family => inet, addr => {10, 0, 0, 1}, port => 5000}),
-    ?assertNot(nquic_path:is_nat_rebinding(PS)).
-
-is_nat_rebinding_undefined_peer_test() ->
-    PS = nquic_path:new(undefined),
-    ?assertNot(nquic_path:is_nat_rebinding(PS)).
-
-is_nat_rebinding_ipv6_test() ->
-    Old = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => 4433},
-    New = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => 5000},
-    PS = nquic_path:new(Old),
-    {PS1, _} = nquic_path:initiate_validation(PS, New),
-    ?assert(nquic_path:is_nat_rebinding(PS1)).

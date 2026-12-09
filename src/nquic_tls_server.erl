@@ -31,9 +31,9 @@ remain there too because they straddle both roles.
     make_certificate_message/2,
     parse_alpn_items/1,
     parse_cipher_suites/1,
-
     select_alpn/2,
-    select_cipher/1, select_cipher/2
+    select_cipher/1,
+    select_cipher/2
 ]).
 -record(server_hello, {
     server_version,
